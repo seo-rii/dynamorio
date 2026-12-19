@@ -30,14 +30,14 @@
  * DAMAGE.
  */
 
-/* Threads call a generated function while another thread keeps switching its
+/* Threads call a generated function while two threads switch its
  * page between read-only and writable, as a JIT that patches under a W^X
  * discipline does, without changing the code.  Making the page writable removes
  * its executable area before the kernel changes the protection, and a caller that
  * executes the code in between adds the area back.  The area must not be added
  * as read-only code: the page is about to be writable, and its writes would go
  * unnoticed.  Debug builds check that no block is built from such an area while
- * the page is writable.
+ * the page is writable. Overlapping changes must remain pending independently.
  */
 
 #include "tools.h"
@@ -47,7 +47,7 @@
 #include <string.h>
 #include <sys/mman.h>
 
-#define ROUNDS 5000
+#define ROUNDS 2500
 #define NUM_CALLERS 3
 
 typedef int (*fn_t)(int);
@@ -72,9 +72,9 @@ static void *
 caller(void *arg)
 {
     fn_t fn = (fn_t)code;
-    int n = 0;
+    unsigned int n = 0;
     while (!atomic_load(&stop)) {
-        if (fn(n & 0xffff) != (n & 0xffff) + 1)
+        if (fn(n & 0xffff) != (int)(n & 0xffff) + 1)
             atomic_fetch_add(&wrong, 1);
         if (n++ == 0)
             atomic_fetch_add(&started, 1);
@@ -82,36 +82,52 @@ caller(void *arg)
     return NULL;
 }
 
+static void *
+change_protection(void *arg)
+{
+    size_t size = *(size_t *)arg;
+    for (int i = 0; i < ROUNDS; i++) {
+        if (mprotect(code, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 ||
+            mprotect(code, size, PROT_READ | PROT_EXEC) != 0) {
+            atomic_fetch_add(&wrong, 1);
+            break;
+        }
+        for (volatile int j = 0; j < 2000; j++) {
+            /* Let the callers run the code between changes. */
+        }
+    }
+    return NULL;
+}
+
 int
 main(void)
 {
-    code = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
+    code = mmap(NULL, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (code == MAP_FAILED) {
         print("mmap failed\n");
         return 1;
     }
     memcpy(code, body, sizeof(body));
-    if (mprotect(code, PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
+    if (mprotect(code, 2 * PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
         print("mprotect failed\n");
         return 1;
     }
     pthread_t threads[NUM_CALLERS];
-    for (int i = 0; i < NUM_CALLERS; i++)
-        pthread_create(&threads[i], NULL, caller, NULL);
+    for (int i = 0; i < NUM_CALLERS; i++) {
+        if (pthread_create(&threads[i], NULL, caller, NULL) != 0)
+            return 1;
+    }
     while (atomic_load(&started) < NUM_CALLERS) {
         /* Wait until every caller has run the code. */
     }
-    for (int i = 0; i < ROUNDS; i++) {
-        if (mprotect(code, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 ||
-            mprotect(code, PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
-            print("mprotect failed\n");
-            return 1;
-        }
-        for (volatile int j = 0; j < 2000; j++) {
-            /* Let the callers run the code between changes. */
-        }
-    }
+    /* Race partly overlapping changes, both covering the function. */
+    pthread_t writer;
+    size_t two_pages = 2 * PAGE_SIZE, one_page = PAGE_SIZE;
+    if (pthread_create(&writer, NULL, change_protection, &two_pages) != 0)
+        return 1;
+    change_protection(&one_page);
+    pthread_join(writer, NULL);
     atomic_store(&stop, 1);
     for (int i = 0; i < NUM_CALLERS; i++)
         pthread_join(threads[i], NULL);

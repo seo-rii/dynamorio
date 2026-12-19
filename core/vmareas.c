@@ -284,11 +284,25 @@ static vm_area_vector_t *pretend_writable_areas;
 /* used for DYNAMO_OPTION(patch_proof_list) areas to watch */
 vm_area_vector_t *patch_proof_areas;
 
-/* Code ranges whose protection a thread is changing, from before the system call
- * until after it (see app_memory_protection_change_start()).  The data of each
- * entry is the new MEMPROT_ protection.  Protected by the executable_areas lock.
+/* Index by the calling dcontext, not by the affected range: two threads
+ * can change overlapping or identical ranges with different protections.
+ * Each dcontext has one pending system call. Protected by executable_areas.
  */
+typedef struct {
+    app_pc start;
+    app_pc end;
+    uint prot;
+} pending_change_t;
 static vm_area_vector_t *pending_protection_changes;
+
+static bool
+pending_protection_change(app_pc start, app_pc end, bool *to_writable);
+
+static void
+free_pending_change(void *data)
+{
+    HEAP_TYPE_FREE(GLOBAL_DCONTEXT, data, pending_change_t, ACCT_VMAREAS, PROTECTED);
+}
 
 /* used for DYNAMO_OPTION(emulate_IAT_writes), though in future may be
  * expanded, so not just ifdef WINDOWS or ifdef PROGRAM_SHEPHERDING
@@ -1654,6 +1668,8 @@ vm_areas_init(void)
     VMVECTOR_ALLOC_VECTOR(pending_protection_changes, GLOBAL_DCONTEXT,
                           VECTOR_SHARED | VECTOR_NO_LOCK | VECTOR_NEVER_MERGE,
                           innermost_lock);
+    vmvector_set_callbacks(pending_protection_changes, free_pending_change, NULL, NULL,
+                           NULL);
     VMVECTOR_ALLOC_VECTOR(emulate_write_areas, GLOBAL_DCONTEXT, VECTOR_SHARED,
                           emulate_write_areas);
     VMVECTOR_ALLOC_VECTOR(IAT_areas, GLOBAL_DCONTEXT, VECTOR_SHARED, IAT_areas);
@@ -1907,6 +1923,14 @@ vm_areas_thread_reset_free(dcontext_t *dcontext)
 void
 vm_areas_thread_exit(dcontext_t *dcontext)
 {
+    /* A thread can go away mid-syscall, e.g., in the child of a fork. */
+    if (pending_protection_changes != NULL &&
+        !vmvector_empty(pending_protection_changes)) {
+        d_r_write_lock(&executable_areas->lock);
+        vmvector_remove_containing_area(pending_protection_changes, (app_pc)dcontext,
+                                        NULL, NULL);
+        d_r_write_unlock(&executable_areas->lock);
+    }
     vm_areas_thread_reset_free(dcontext);
 #ifdef DEBUG
     /* for non-debug we do fast exit path and don't free local heap */
@@ -6486,10 +6510,16 @@ add_executable_vm_areas_for_protection_change(app_pc base, size_t size, uint vm_
          * app_memory_protection_change_start()).  We leave that in place, and the
          * rest of the region is added when it is executed.
          */
-        if (executable_vm_area_overlap(base, end, true /*have writelock*/)) {
+        /* A concurrent change may also make these pages writable after
+         * our read-only syscall. In that case let the next execution
+         * classify the area using all outstanding changes.
+         */
+        bool to_writable;
+        if (executable_vm_area_overlap(base, end, true /*have writelock*/) ||
+            (pending_protection_change(base, end, &to_writable) && to_writable)) {
             LOG(GLOBAL, LOG_VMAREAS, 2,
-                "\tnot adding " PFX "-" PFX ": another thread added an area in it\n",
-                base, end);
+                "\tnot adding " PFX "-" PFX ": overlapping area or pending write\n", base,
+                end);
             d_r_write_unlock(&executable_areas->lock);
             return;
         }
@@ -6985,8 +7015,15 @@ app_memory_protection_change_internal(dcontext_t *dcontext, bool update_areas,
             false /*keep futures*/, true /*exec invalid*/, false /*don't force synchall*/,
             THREAD_SYNCH_NO_LOCKS_NO_XFER _IF_DGCDIAG(NULL));
         should_finish_flushing = true;
-        replace_executable_vm_areas_for_protection_change(base, base + size,
-                                                          image ? VM_UNMOD_IMAGE : 0, 0);
+        /* Do not publish a read-only area while another syscall can
+         * still make it writable. Re-discover it on the next execution.
+         */
+        bool to_writable;
+        if (pending_protection_change(base, base + size, &to_writable) && to_writable)
+            remove_executable_vm_area(base, base + size, true /*have lock*/);
+        else
+            replace_executable_vm_areas_for_protection_change(
+                base, base + size, image ? VM_UNMOD_IMAGE : 0, 0);
     }
     /* also look for calls making data executable
      * XXX: perhaps should do a write_keep for this is_executable, to bind
@@ -7278,12 +7315,11 @@ pending_protection_change(app_pc start, app_pc end, bool *to_writable /* OUT */)
         return false;
     vmvector_iterator_start(pending_protection_changes, &vmvi);
     while (vmvector_iterator_hasnext(&vmvi)) {
-        app_pc entry_start, entry_end;
-        uint prot =
-            (uint)(ptr_uint_t)vmvector_iterator_next(&vmvi, &entry_start, &entry_end);
-        if (entry_start < end && start < entry_end) {
+        pending_change_t *entry =
+            (pending_change_t *)vmvector_iterator_next(&vmvi, NULL, NULL);
+        if (entry->start < end && start < entry->end) {
             found = true;
-            if (TESTANY(MEMPROT_WRITE, prot))
+            if (TESTANY(MEMPROT_WRITE, entry->prot))
                 *to_writable = true;
         }
     }
@@ -7291,9 +7327,9 @@ pending_protection_change(app_pc start, app_pc end, bool *to_writable /* OUT */)
     return found;
 }
 
-/* Narrows [*start, *end), which contains pc, so that it lies either within one
- * pending protection change or outside all of them, and returns whether pc is in
- * one that makes the code writable.  A memory region can span pages with
+/* Narrow [*start, *end) to the interval containing pc over which the set
+ * of outstanding changes is constant. Return whether any of these changes
+ * makes the code writable. A memory region can span pages with
  * different pending changes, or with none.  Caller must hold the executable_areas
  * lock.
  */
@@ -7307,20 +7343,19 @@ clip_to_pending_protection_change(app_pc pc, app_pc *start /* IN/OUT */,
         return false;
     vmvector_iterator_start(pending_protection_changes, &vmvi);
     while (vmvector_iterator_hasnext(&vmvi)) {
-        app_pc entry_start, entry_end;
-        uint prot =
-            (uint)(ptr_uint_t)vmvector_iterator_next(&vmvi, &entry_start, &entry_end);
-        if (entry_end <= *start || entry_start >= *end)
+        pending_change_t *entry =
+            (pending_change_t *)vmvector_iterator_next(&vmvi, NULL, NULL);
+        if (entry->end <= *start || entry->start >= *end)
             continue;
-        if (pc >= entry_start && pc < entry_end) {
-            *start = MAX(*start, entry_start);
-            *end = MIN(*end, entry_end);
-            if (TESTANY(MEMPROT_WRITE, prot))
+        if (pc >= entry->start && pc < entry->end) {
+            *start = MAX(*start, entry->start);
+            *end = MIN(*end, entry->end);
+            if (TESTANY(MEMPROT_WRITE, entry->prot))
                 to_writable = true;
-        } else if (entry_end <= pc)
-            *start = MAX(*start, entry_end);
+        } else if (entry->end <= pc)
+            *start = MAX(*start, entry->end);
         else
-            *end = MIN(*end, entry_start);
+            *end = MIN(*end, entry->start);
     }
     vmvector_iterator_stop(&vmvi);
     return to_writable;
@@ -7391,8 +7426,14 @@ app_memory_protection_change_start(dcontext_t *dcontext, app_pc base, size_t siz
         return;
     LOG(THREAD, LOG_VMAREAS, 2, "code region " PFX "-" PFX " is changing to %s\n", base,
         end, memprot_string(prot));
+    pending_change_t *entry =
+        HEAP_TYPE_ALLOC(GLOBAL_DCONTEXT, pending_change_t, ACCT_VMAREAS, PROTECTED);
+    entry->start = base;
+    entry->end = end;
+    entry->prot = prot;
     d_r_write_lock(&executable_areas->lock);
-    vmvector_add(pending_protection_changes, base, end, (void *)(ptr_uint_t)prot);
+    vmvector_add(pending_protection_changes, (app_pc)dcontext, (app_pc)dcontext + 1,
+                 entry);
     d_r_write_unlock(&executable_areas->lock);
 }
 
@@ -7411,11 +7452,11 @@ app_memory_protection_change_done(dcontext_t *dcontext, app_pc base, size_t size
     if (end <= base || vmvector_empty(pending_protection_changes))
         return;
     d_r_write_lock(&executable_areas->lock);
-    if (!vmvector_overlap(pending_protection_changes, base, end)) {
+    if (!vmvector_remove_containing_area(pending_protection_changes, (app_pc)dcontext,
+                                         NULL, NULL)) {
         d_r_write_unlock(&executable_areas->lock);
         return;
     }
-    vmvector_remove(pending_protection_changes, base, end);
     remove_areas = success && !TESTANY(MEMPROT_EXEC, prot) &&
         executable_vm_area_overlap(base, end, true /*have writelock*/);
     d_r_write_unlock(&executable_areas->lock);
@@ -8447,22 +8488,36 @@ check_thread_vm_area(dcontext_t *dcontext, app_pc pc, app_pc tag, void **vmlist,
             app_pc area_start = base_pc, area_end = base_pc + size;
             bool becoming_writable =
                 clip_to_pending_protection_change(pc, &area_start, &area_end);
-            base_pc = area_start;
-            size = area_end - area_start;
             if (becoming_writable) {
                 LOG(GLOBAL, LOG_VMAREAS, 2,
                     "\tNew executable region " PFX "-" PFX " is becoming writable\n",
-                    base_pc, base_pc + size);
+                    area_start, area_end);
                 frag_flags |= SANDBOX_FLAG();
             } else {
-                /* The protection we read before taking the lock can predate a change
-                 * that has completed since: read it again now that a change cannot
-                 * start or finish (both take this lock).
+                /* A change since the initial query can split the region as well
+                 * as change its protection. Only use the part that still contains pc.
                  */
+                app_pc cur_base;
+                size_t cur_size;
                 uint cur_prot;
-                if (get_memory_info(pc, NULL, NULL, &cur_prot))
+                if (get_memory_info(pc, &cur_base, &cur_size, &cur_prot)) {
+                    area_start = MAX(area_start, cur_base);
+                    area_end = MIN(area_end, cur_base + cur_size);
                     prot |= (cur_prot & MEMPROT_WRITE);
+                }
             }
+            /* A neighboring area can be tracked with a different protection
+             * even when the kernel has coalesced the mappings. Do not apply
+             * this page's write policy to that area.
+             */
+            app_pc prev_end, next_start;
+            if (vmvector_lookup_prev_next(executable_areas, pc, NULL, &prev_end,
+                                          &next_start, NULL)) {
+                area_start = MAX(area_start, prev_end);
+                area_end = MIN(area_end, next_start);
+            }
+            base_pc = area_start;
+            size = area_end - area_start;
             if (TESTANY(MEMPROT_WRITE, prot) || becoming_writable) {
                 vm_flags |= VM_WRITABLE;
                 STATS_INC(num_writable_code_regions);
