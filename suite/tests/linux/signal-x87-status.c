@@ -49,8 +49,8 @@
 #define X87_PRECISION 0x20  /* PE: set by rounding 1.5 to an integer. */
 #define X87_TOP_MASK 0x3800 /* One value pushed: TOP == 7. */
 
-static volatile int handled;
-static volatile uint16_t frame_status;
+static volatile sig_atomic_t handled;
+static volatile sig_atomic_t frame_status;
 static uint16_t live_status;
 static int rounded;
 static const double one_half = 1.5;
@@ -60,7 +60,8 @@ handler(int sig, siginfo_t *info, void *raw)
 {
     ucontext_t *uc = (ucontext_t *)raw;
     /* Only integer accesses here, so the compiler emits no x87 code. */
-    frame_status = uc->uc_mcontext.fpregs->swd;
+    if (uc->uc_mcontext.fpregs != NULL)
+        frame_status = uc->uc_mcontext.fpregs->swd;
     handled++;
 }
 
@@ -72,7 +73,8 @@ main(void)
     act.sa_sigaction = handler;
     act.sa_flags = SA_SIGINFO;
     sigemptyset(&act.sa_mask);
-    sigaction(SIGUSR1, &act, NULL);
+    if (sigaction(SIGUSR1, &act, NULL) != 0)
+        return 1;
     long pid = getpid(), tid = syscall(SYS_gettid);
     /* Set the precision flag and leave 1.5 on the stack, then signal this
      * thread with no x87 instruction in between.  Store the status word that
