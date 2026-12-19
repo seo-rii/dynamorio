@@ -4624,8 +4624,11 @@ adjust_syscall_for_restart(dcontext_t *dcontext, thread_sig_info_t *info, int si
          */
         return false;
     }
-    /* Don't restart if the app's handler says not to */
+    /* When a client observes SIG_IGN we queue it for the client, but no
+     * application handler runs to interrupt the syscall.
+     */
     if (info->sighand->action[sig] != NULL &&
+        info->sighand->action[sig]->handler != (handler_t)SIG_IGN &&
         !TESTANY(SA_RESTART, info->sighand->action[sig]->flags)) {
         return false;
     }
@@ -4895,7 +4898,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     if (get_at_syscall(dcontext))
         syslen = syscall_instr_length(dr_get_isa_mode(dcontext));
 
-    if (info->sighand->action[sig] != NULL &&
+    /* Linux keeps ignored signals pending while blocked. They are visible
+     * to sigpending and can be consumed by sigtimedwait.
+     */
+    if (IF_LINUX(!blocked &&) info->sighand->action[sig] != NULL &&
         info->sighand->action[sig]->handler == (handler_t)SIG_IGN
         /* If a client registered a handler, put this in the queue.
          * Races between registering, queueing, and delivering are fine.
