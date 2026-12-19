@@ -2968,7 +2968,7 @@ fragment_delete(dcontext_t *dcontext, fragment_t *f, uint actions)
 {
     bool acquired_shared_vm_lock = false;
     bool acquired_fragdel_lock = false;
-#ifdef UNIX
+#if defined(UNIX) && !defined(LINUX_KERNEL)
     /* The signal handler may hold f to re-link it when the signal is delivered. */
     if (dcontext != GLOBAL_DCONTEXT)
         signal_forget_deleted_fragment(dcontext, f);
@@ -5419,7 +5419,7 @@ check_flush_queue(dcontext_t *dcontext, fragment_t *was_I_flushed)
     per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
     bool not_flushed = true;
     ASSERT_OWN_MUTEX(true, &pt->linking_lock);
-#ifdef UNIX
+#if defined(UNIX) && !defined(LINUX_KERNEL)
     /* We are about to free flushed fragments, or to give up our claim on them. */
     signal_forget_flushed_fragment(dcontext);
 #endif
