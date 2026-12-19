@@ -159,9 +159,31 @@ test_masks(void)
     if (signalfd(a, &second, 0) != a)
         print("updating signalfd did not return the original descriptor\n");
     check_signal(a, SIGUSR2);
+    /* A fresh signalfd has its own open file description even when the
+     * signal queue is shared.  A dup, in contrast, shares the status flags.
+     */
+    b = signalfd(-1, &second, 0);
+    if (b < 0 || (fcntl(b, F_GETFL) & O_NONBLOCK) != 0 ||
+        (fcntl(a, F_GETFL) & O_NONBLOCK) == 0)
+        print("second signalfd inherited NONBLOCK\n");
+    close(b);
     b = signalfd(-1, &second, flags);
     if (b < 0 || fcntl(b, F_GETFD) != FD_CLOEXEC)
         print("second signalfd did not retain CLOEXEC\n");
+    if (fcntl(a, F_SETFL, 0) != 0 || (fcntl(b, F_GETFL) & O_NONBLOCK) == 0)
+        print("two signalfds share status flags\n");
+    if (fcntl(b, F_SETFL, O_NONBLOCK) != 0)
+        exit(1);
+    close(a);
+    check_signal(b, SIGUSR2);
+    a = dup(b);
+    if (a < 0)
+        exit(1);
+    close(b);
+    check_signal(a, SIGUSR2);
+    b = signalfd(-1, &first, flags);
+    if (b < 0 || dup2(a, b) != b)
+        exit(1);
     close(a);
     check_signal(b, SIGUSR2);
     close(b);

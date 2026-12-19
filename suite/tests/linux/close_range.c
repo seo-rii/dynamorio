@@ -78,6 +78,39 @@ close_private_copy(void *arg)
     return NULL;
 }
 
+static void *
+close_shared_copy(void *arg)
+{
+    int fd = *(int *)arg;
+    if (do_close_range(fd, fd, 0) != 0)
+        print("ERROR: shared close_range failed\n");
+    return NULL;
+}
+
+/* Either the new signalfd gets a different number, or the kernel has
+ * already closed the old descriptor and it can reuse the same number.
+ * In neither case may the worker erase the new signalfd registration.
+ */
+static void
+test_signalfd_reuse(void)
+{
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    for (int i = 0; i < 16; ++i) {
+        pthread_t worker;
+        int old = open("/dev/null", O_RDONLY);
+        if (old < 0 || pthread_create(&worker, NULL, close_shared_copy, &old) != 0)
+            exit(1);
+        int fd = signalfd(-1, &mask, SFD_NONBLOCK);
+        if (pthread_join(worker, NULL) != 0 || fd < 0)
+            exit(1);
+        if (signalfd(fd, &mask, 0) != fd)
+            print("ERROR: range cleanup removed a new signalfd\n");
+        close(fd);
+    }
+}
+
 static void
 test_unshared_signalfd(void)
 {
@@ -114,6 +147,7 @@ main(void)
     if (is_open(fds[0]))
         print("ERROR: single descriptor still open\n");
     test_unshared_signalfd();
+    test_signalfd_reuse();
 
     /* Invalid arguments must fail with a positive errno. */
     errno = 0;
@@ -139,7 +173,14 @@ main(void)
         print("ERROR: CLOSE_RANGE_CLOEXEC failed with errno %d\n", errno);
     }
 
-    /* The whole remaining descriptor space, as closefrom(3) does. */
+    /* Exercise both the INT_MAX bound in i#8222 and the full UINT_MAX range
+     * used by closefrom(3).  Reuse a number from the first closed range.
+     */
+    if (do_close_range(fds[3], INT_MAX, 0) != 0 || is_open(fds[3]))
+        print("ERROR: close_range to INT_MAX failed\n");
+    fds[3] = fcntl(fds[2], F_DUPFD, fds[3]);
+    if (fds[3] < 0)
+        return 1;
     if (do_close_range(fds[1], UINT_MAX, 0) != 0)
         print("ERROR: close_range to UINT_MAX failed with errno %d\n", errno);
     for (int i = 1; i < 4; i++) {

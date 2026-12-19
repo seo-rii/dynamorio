@@ -5501,6 +5501,9 @@ ignorable_system_call_normalized(int num)
     case SYS_close_range:
 #endif
     case SYS_close:
+#ifdef LINUX
+    case SYS_dup:
+#endif
 #ifdef SYS_dup2
     case SYS_dup2:
 #endif
@@ -8344,6 +8347,7 @@ pre_system_call(dcontext_t *dcontext)
                     handle_close_generic_pre(dcontext, STDOUT, false);
                 if (first_fd <= STDERR && last_fd >= STDERR)
                     handle_close_generic_pre(dcontext, STDERR, false);
+                IF_LINUX(signal_begin_close_range());
             }
             /* Work is bounded by the number of private descriptors, not the
              * numeric size of the range (which is commonly [3, UINT_MAX]).
@@ -8375,9 +8379,9 @@ pre_system_call(dcontext_t *dcontext)
             /* Releasing a signalfd can close its protected backing pipes, so
              * this must run after releasing fd_table (lock order).
              */
-            if (!is_cloexec && closed_end > first_fd)
-                signal_handle_close_range(
-                    dcontext, first_fd, (uint)(closed_end - 1),
+            if (!is_cloexec)
+                signal_end_close_range(
+                    dcontext, first_fd, closed_end,
                     TESTANY(CLOSE_RANGE_UNSHARE, (uint)sys_param(dcontext, 2)));
 #    endif
         }
@@ -8398,6 +8402,9 @@ pre_system_call(dcontext_t *dcontext)
 #endif
         break;
     }
+#ifdef LINUX
+    case SYS_dup: dcontext->sys_param0 = sys_param(dcontext, 0); break;
+#endif
 #if defined(SYS_dup2) || defined(SYS_dup3)
 #    ifdef SYS_dup3
     case SYS_dup3:
@@ -8407,6 +8414,7 @@ pre_system_call(dcontext_t *dcontext)
 #    endif
     {
         file_t newfd = (file_t)sys_param(dcontext, 1);
+        dcontext->sys_param0 = sys_param(dcontext, 0);
         if (fd_is_dr_owned(newfd) || fd_is_in_private_range(newfd)) {
             SYSLOG_INTERNAL_WARNING_ONCE("app trying to dup-close DR file(s)");
             LOG(THREAD, LOG_TOP | LOG_SYSCALLS, 1,
@@ -9708,16 +9716,19 @@ post_system_call(dcontext_t *dcontext)
     /****************************************************************************/
     /* FILES */
 
-#ifdef SYS_dup2
-    case SYS_dup2: IF_LINUX(case SYS_dup3:) {
-#    ifdef LINUX
-            if (success) {
-                signal_handle_dup(dcontext, (file_t)sys_param(dcontext, 1),
-                                  (file_t)result);
-            }
+#ifdef LINUX
+    case SYS_dup:
+    case SYS_dup3:
+#endif
+#if defined(SYS_dup2) || defined(LINUX)
+#    ifdef SYS_dup2
+    case SYS_dup2:
 #    endif
-            break;
-        }
+#    ifdef LINUX
+        if (success)
+            signal_handle_dup(dcontext, (file_t)dcontext->sys_param0, (file_t)result);
+#    endif
+        break;
 #endif
 
 #ifdef MACOS
