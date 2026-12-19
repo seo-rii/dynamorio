@@ -6787,7 +6787,15 @@ dr_get_mcontext_priv(dcontext_t *dcontext, dr_mcontext_t *dmc, priv_mcontext_t *
     /* XXX: should we set the pc field?
      * If we do we'll have to adopt a different solution for i#1685 in our Windows
      * hooks where today we use the pc slot for temp storage.
+     * The out-of-line clean call save records a code cache address there for the
+     * signal handler: do not report it, also not to a request for part of the
+     * context or from a client built with a smaller dr_mcontext_t.
      */
+    if (mc != NULL)
+        mc->pc = NULL;
+    else if (TESTANY(DR_MC_CONTROL, dmc->flags) &&
+             dmc->size > offsetof(dr_mcontext_t, pc))
+        dmc->pc = NULL;
 
     return true;
 }
@@ -6852,8 +6860,20 @@ dr_set_mcontext(void *drcontext, dr_mcontext_t *context)
 #    endif
     }
 #endif
+#if defined(X86) && defined(UNIX)
+    /* The clean call's saved pc is private to the signal handler. In particular,
+     * dr_get_mcontext() returns NULL here, which a client can pass right back.
+     * Preserve the continuation even if a later context field fails validation.
+     */
+    app_pc continuation = state->pc;
+    bool copied = dr_mcontext_to_priv_mcontext(state, context);
+    state->pc = continuation;
+    if (!copied)
+        return false;
+#else
     if (!dr_mcontext_to_priv_mcontext(state, context))
         return false;
+#endif
 #if defined(AARCHXX) || defined(RISCV64)
     if (TESTANY(DR_MC_INTEGER, context->flags)) {
         /* restore the reg val on the stack clobbered by the copy above */
