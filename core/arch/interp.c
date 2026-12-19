@@ -211,6 +211,7 @@ typedef struct {
     bool full_decode;   /* decode every instruction into a separate instr_t? */
     bool follow_direct; /* elide unconditional branches? */
     bool check_vm_area; /* whether to call check_thread_vm_area() */
+    bool stopped_at_vm_area; /* a transfer or fall-through was rejected */
     uint num_elide_jmp;
     uint num_elide_call;
     app_pc last_page;
@@ -750,6 +751,7 @@ check_new_page_contig(dcontext_t *dcontext, build_bb_t *bb, app_pc new_pc)
                                    * flags.
                                    */
                                   !is_first_instr /*xfer*/)) {
+            bb->stopped_at_vm_area = true;
             return false;
         }
     }
@@ -808,8 +810,10 @@ check_new_page_jmp(dcontext_t *dcontext, build_bb_t *bb, app_pc new_pc)
     /* need to check this even if an intra-page jmp b/c we allow sub-page vm regions */
     if (!check_thread_vm_area(dcontext, new_pc, bb->start_pc,
                               (bb->record_vmlist ? &bb->vmlist : NULL), &bb->flags,
-                              &bb->checked_end, true /*xfer*/))
+                              &bb->checked_end, true /*xfer*/)) {
+        bb->stopped_at_vm_area = true;
         return false;
+    }
     if (bb->overlap_info != NULL)
         update_overlap_info(dcontext, bb, new_pc, true /*jmp*/);
     bb->flags |= FRAG_HAS_DIRECT_CTI;
@@ -4060,7 +4064,18 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
 
     STATS_TRACK_MAX(max_instrs_in_a_bb, total_instrs);
 
-    if (stop_bb_on_fallthrough && TESTANY(FRAG_HAS_DIRECT_CTI, bb->flags)) {
+    /* A flushed fragment is reconstructed without VM checks. If a rejected
+     * transfer determined this block's end, preserve its translations now
+     * and keep it out of traces that would lose that boundary. Sandboxed
+     * blocks already have a bounded copy of the original instructions.
+     */
+    bool save_boundary = bb->for_cache && bb->stopped_at_vm_area &&
+        !TESTANY(FRAG_SELFMOD_SANDBOXED | FRAG_COARSE_GRAIN, bb->flags);
+    if (save_boundary)
+        bb->flags |= FRAG_HAS_TRANSLATION_INFO | FRAG_CANNOT_BE_TRACE;
+    bool stop_elision = stop_bb_on_fallthrough && TESTANY(FRAG_HAS_DIRECT_CTI, bb->flags);
+    if (stop_elision ||
+        (save_boundary && (!bb->record_translation || !bb->full_decode))) {
         /* If we followed a direct cti to an instruction straddling a vmarea
          * boundary, we can't actually do the elision.  See the
          * sandbox_last_byte() test case in security-common/sandbox.c.  Restart
@@ -4072,10 +4087,8 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
          * earlier and is marked as selfmod.  hotp_num_frag_direct_cti will
          * track this for now.
          */
-        ASSERT(bb->follow_direct); /* else, infinite loop possible */
-        BBPRINT(bb, 2,
-                "*** must rebuild bb to avoid following direct cti to "
-                "incompatible vmarea\n");
+        ASSERT(!stop_elision || bb->follow_direct);
+        BBPRINT(bb, 2, "*** must rebuild bb at incompatible vmarea\n");
         STATS_INC(num_bb_end_early);
         instrlist_clear_and_destroy(dcontext, bb->ilist);
         if (bb->vmlist != NULL) {
@@ -4087,7 +4100,10 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
          * incompatible flags.
          */
         bb->flags &= ~FRAG_HAS_DIRECT_CTI;
-        bb->follow_direct = false;
+        if (stop_elision)
+            bb->follow_direct = false;
+        bb->num_elide_jmp = bb->num_elide_call = 0;
+        bb->checked_start_vmarea = false;
         bb->exit_type = 0;      /* i#577 */
         bb->exit_target = NULL; /* i#928 */
         /* overlap info will be reset by check_new_page_start */
