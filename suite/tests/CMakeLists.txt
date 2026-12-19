@@ -6217,6 +6217,9 @@ if (UNIX)
     torunonly_native(code_api|linux.riscv64-vstart.native linux.riscv64-vstart
       "" linux/riscv64-vstart.c "")
   endif ()
+  if (LINUX AND X86) # The test generates x86 code and uses memfd_create().
+    tobuild(linux.mmap-fixed-code linux/mmap-fixed-code.c)
+  endif ()
   tobuild(linux.zero-length-mem-ranges linux/zero-length-mem-ranges.c)
   tobuild(linux.signal0000 linux/signal0000.c)
   tobuild(linux.signal0001 linux/signal0001.c)
