@@ -6217,6 +6217,9 @@ if (UNIX)
     torunonly_native(code_api|linux.riscv64-vstart.native linux.riscv64-vstart
       "" linux/riscv64-vstart.c "")
   endif ()
+  if (LINUX AND X86) # The test generates x86 code and uses memfd_create().
+    tobuild(linux.mmap-fixed-code linux/mmap-fixed-code.c)
+  endif ()
   tobuild(linux.zero-length-mem-ranges linux/zero-length-mem-ranges.c)
   tobuild(linux.signal0000 linux/signal0000.c)
   tobuild(linux.signal0001 linux/signal0001.c)
@@ -6295,6 +6298,22 @@ if (UNIX)
       tobuild_ops(linux.signal-flush-race linux/signal-flush-race.c
         "-max_pending_signals 64" "")
       link_with_pthread(linux.signal-flush-race)
+    endif ()
+
+    if (X86) # The test generates x86 code.
+      tobuild_ops(linux.selfmod-patch-race linux/selfmod-patch-race.c
+        "-sandbox_writable" "")
+      link_with_pthread(linux.selfmod-patch-race)
+      if (X64)
+        tobuild_ops(linux.selfmod-scatter linux/selfmod-scatter.c
+          "-sandbox_writable" "")
+      endif ()
+    endif ()
+
+    # The race is detected by a consistency check in debug builds.
+    if (X86 AND DEBUG) # The test generates x86 code.
+      tobuild(linux.mprotect-code-race linux/mprotect-code-race.c)
+      link_with_pthread(linux.mprotect-code-race)
     endif ()
 
     if (NOT ANDROID)
