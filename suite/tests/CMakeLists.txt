@@ -6385,6 +6385,10 @@ if (UNIX)
     tobuild_ops(linux.vfork-concurrent linux/vfork-concurrent.c "" "${execve-sub-path}")
     link_with_pthread(linux.vfork-concurrent)
   endif ()
+  if (LINUX AND X86 AND X64)
+    # The clone3 trampoline is x86-64 assembly.
+    tobuild(linux.clone3-clear-sighand linux/clone3-clear-sighand.c)
+  endif ()
 
   if (NOT RISCV64)
     # runs of other builds with custom DR options
