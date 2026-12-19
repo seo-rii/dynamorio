@@ -843,6 +843,16 @@ enum {
 #endif
 };
 
+#ifdef X86
+/* On x86-32 with private IBL targets, the flags restore needs XDI to
+ * address the saved XAX in the dcontext. Leave the XDI spill alone and use
+ * the unused XAX slot for the tag. Otherwise XDI can be restored first.
+ */
+#    define IBL_HIT_TAG_SLOT (IBL_EFLAGS_IN_TLS() ? TLS_REG3_SLOT : TLS_REG0_SLOT)
+/* IBL_HIT_TAG_SLOT for IBL routines that address the dcontext directly. */
+#    define IBL_HIT_TAG_OFFS SCRATCH_REG3_OFFS
+#endif
+
 /* A simple linker to give us indirection for patching after relocating structures */
 typedef struct patch_entry_t {
     union {
