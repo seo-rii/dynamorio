@@ -46,6 +46,9 @@
 
 #include "tools.h"
 
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -81,12 +84,14 @@ set_imm32(size_t offs, int value)
 static void
 check_result(const char *what, int got, int want)
 {
-    if (got != want)
+    if (got != want) {
         print("%s: got %d, want %d\n", what, got, want);
+        exit(1);
+    }
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
     page = (size_t)sysconf(_SC_PAGESIZE);
     code = mmap(NULL, PAGES * page, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -144,6 +149,19 @@ main(void)
     size_t self_imm = self + 6;
 
     check_result("page 0", call_at(0), 0);
+    if (argc > 1 && strcmp(argv[1], "check-neighbor") == 0) {
+        /* A normal application store would fault and be retried even if DR
+         * mistakenly protected the entire mapping. A kernel copy to a page
+         * with no code should succeed on the first try with page tracking.
+         */
+        int fd = open("/dev/zero", O_RDONLY);
+        if (fd < 0 || read(fd, code + 8 * page, 1) != 1) {
+            perror("read into unused page");
+            return 1;
+        }
+        close(fd);
+        check_result("unused page", code[8 * page], 0);
+    }
     check_result("page 1", call_at(page), 10);
     check_result("page 2", call_at(2 * page), 20);
     check_result("span", call_at(span), 7);

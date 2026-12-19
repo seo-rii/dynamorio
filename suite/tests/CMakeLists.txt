@@ -6290,7 +6290,7 @@ if (UNIX)
       link_with_pthread(linux.selfmod-fault)
       # Generated code on several pages, tracked one page at a time.
       tobuild_ops(linux.selfmod-pages linux/selfmod-pages.c
-        "-page_granular_writable_code" "")
+        "-page_granular_writable_code" "check-neighbor")
       torunonly(linux.selfmod-pages-default linux.selfmod-pages
         linux/selfmod-pages.c "" "")
       torunonly(linux.selfmod-fault-pages linux.selfmod-fault linux/selfmod-fault.c
