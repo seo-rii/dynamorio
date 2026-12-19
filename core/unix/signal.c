@@ -4675,14 +4675,18 @@ adjust_syscall_for_restart(dcontext_t *dcontext, thread_sig_info_t *info, int si
     if (pc == vsyscall_sysenter_return_pc) {
 #ifdef X86
         sc->SC_XIP = (ptr_uint_t)(vsyscall_syscall_end_pc - sys_inst_len);
-        /* To restart sysenter we must re-copy xsp into xbp, as xbp is
-         * clobbered by the kernel.
+        /* Recreate the vDSO's setup of ebp before the syscall instruction.
+         * SYSENTER takes the user stack pointer in ebp. On AMD the 32-bit
+         * SYSCALL instead takes the second argument in ebp, since the
+         * instruction overwrites ecx. The restart context has that argument
+         * back in ecx for the kernel's int 0x80 fallback.
          * XXX: The kernel points at the int 0x80 in vsyscall on a restart
          * and so doesn't have to do this: should we do that too?  If so we'll
          * have to avoid interpreting our own hook which is right after the
          * int 0x80.
          */
-        sc->SC_XBP = sc->SC_XSP;
+        sc->SC_XBP =
+            get_syscall_method() == SYSCALL_METHOD_SYSCALL ? sc->SC_XCX : sc->SC_XSP;
 #else
         ASSERT_NOT_REACHED();
 #endif
