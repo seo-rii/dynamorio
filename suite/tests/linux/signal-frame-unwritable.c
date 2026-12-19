@@ -48,13 +48,10 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
 
 #define STACK_SIZE (64 * 1024)
 #define DEADLINE_MS 20000
-
-static volatile int sink, depth = -1;
 
 static void
 exit_42(int sig)
@@ -93,40 +90,24 @@ handle(int sig, void (*handler)(int), bool altstack)
         _exit(3);
 }
 
-/* Stops only at a depth no stack reaches, so the compiler sees a base case. */
-static int
-recurse(int n)
-{
-    volatile char pad[256];
-    pad[n & 255] = (char)n;
-    if (n == depth)
-        return 0;
-    return recurse(n + 1) + pad[3];
-}
-
-static void
-overflow(void)
-{
-    sink = recurse(0);
-}
-
-/* Recurses on a small stack whose guard page is just below it, so the fault and
- * the frame for its handler land on the guard page.
+/* Use the same x86-64 assembly on glibc and musl, which has no swapcontext.
+ * The last push faults on the guard page, leaving %rsp at the bottom of
+ * the writable stack. Only the alternate stack can hold a signal frame.
  */
 static void
 run_overflow(void)
 {
-    static ucontext_t main_uc, uc;
     byte *region = mmap(NULL, PAGE_SIZE + STACK_SIZE, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (region == MAP_FAILED || mprotect(region, PAGE_SIZE, PROT_NONE) != 0 ||
-        getcontext(&uc) != 0)
+    if (region == MAP_FAILED || mprotect(region, PAGE_SIZE, PROT_NONE) != 0)
         _exit(3);
-    uc.uc_stack.ss_sp = region + PAGE_SIZE;
-    uc.uc_stack.ss_size = STACK_SIZE;
-    uc.uc_link = &main_uc;
-    makecontext(&uc, overflow, 0);
-    swapcontext(&main_uc, &uc);
+    __asm__ __volatile__("mov %0, %%rsp\n\t"
+                         "1: pushq $0\n\t"
+                         "jmp 1b"
+                         :
+                         : "r"(region + PAGE_SIZE + STACK_SIZE)
+                         : "memory");
+    __builtin_unreachable();
 }
 
 static void

@@ -6528,8 +6528,14 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
             return execute_handler_from_cache(dcontext, SIGSEGV, our_frame, sc_orig, f,
                                               NULL);
         }
-        if (execute_default_from_cache(dcontext, SIGSEGV, our_frame, sc_orig, false))
-            *get_sigcontext_from_rt_frame(our_frame) = *sc_orig;
+        /* The SIGSEGV came from building the signal frame. Re-executing
+         * the original instruction could raise a different signal instead.
+         * Unlike a signal forged from dispatch, we are still in the cache.
+         */
+        KSTOP_NOT_MATCHING_NOT_PROPAGATED(fcache_default);
+        execute_default_from_cache(dcontext, SIGSEGV, our_frame, sc_orig,
+                                   true /*forged*/);
+        ASSERT_NOT_REACHED();
         return false;
     }
     LOG(THREAD, LOG_ASYNCH, 3, "\tcopied frame from " PFX " to " PFX "\n", our_frame,
