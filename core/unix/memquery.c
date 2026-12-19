@@ -262,10 +262,11 @@ memquery_library_bounds_by_iterator_internal(
             /* Found a .bss section. Check current mapping (note might only be
              * part of the mapping (due to os region merging? XXX investigate).
              */
-            ASSERT_CURIOSITY(iter.vm_start == cur_end /* no gaps, XXX might there be
-                                                       * a gap if the file has large
-                                                       * alignment and no data section?
-                                                       * curiosity for now*/);
+            /* A BSS-only PT_LOAD can be separated from file-backed pages
+             * by an unmapped gap in a fixed executable.
+             */
+            ASSERT_CURIOSITY(iter.vm_start >= cur_end &&
+                             iter.vm_start < mod_start + image_size);
             ASSERT_CURIOSITY(iter.inode == 0); /* .bss is anonymous */
             /* should be big enough */
             ASSERT_CURIOSITY(iter.vm_end - mod_start >= image_size);
