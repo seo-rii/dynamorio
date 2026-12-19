@@ -2486,6 +2486,11 @@ insert_selfmod_sandbox(dcontext_t *dcontext, instrlist_t *ilist, uint flags,
                 instrlist_set_translation_target(ilist, instr_get_translation(instr));
             }
 #    ifdef X86
+            /* The block builder ends a sandboxed block at a scatter. Its
+             * vector index cannot be used in sandbox_write's scalar LEA.
+             */
+            if (instr_is_scatter(instr))
+                continue;
             if (opcode == OP_rep_ins || opcode == OP_rep_movs || opcode == OP_rep_stos) {
                 sandbox_rep_instr(dcontext, ilist, instr, next, start_pc, end_pc);
                 continue;

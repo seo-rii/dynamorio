@@ -6304,6 +6304,10 @@ if (UNIX)
       tobuild_ops(linux.selfmod-patch-race linux/selfmod-patch-race.c
         "-sandbox_writable" "")
       link_with_pthread(linux.selfmod-patch-race)
+      if (X64)
+        tobuild_ops(linux.selfmod-scatter linux/selfmod-scatter.c
+          "-sandbox_writable" "")
+      endif ()
     endif ()
 
     # The race is detected by a consistency check in debug builds.

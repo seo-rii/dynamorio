@@ -4114,6 +4114,16 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
             if (!bb_process_interrupt(dcontext, bb))
                 break;
         }
+#ifdef X86
+        /* A scatter has a separate address for each active lane. End this
+         * block at the scatter so that a write to any following instruction
+         * is detected by the next block's entry check.
+         */
+        else if (TESTANY(FRAG_SELFMOD_SANDBOXED, bb->flags) &&
+                 INTERNAL_OPTION(sandbox_writes) && instr_is_scatter(bb->instr)) {
+            break;
+        }
+#endif
 #ifdef AARCH64
         /* Cut off sandboxed fragments after an ISB instruction when -sandbox_writes is
          * off. Even on hardware with icache coherency, AArch64 requires an ISB
