@@ -3213,10 +3213,11 @@ append_ibl_found(dcontext_t *dcontext, instrlist_t *ilist, ibl_code_t *ibl_code,
          * redirected start_pc would reload FAKE_TAG and send the app there.
          * We keep a copy of the tag instead, as below for the no-prefix case:
          *     <save    %xbx to IBL_HIT_TAG slot>
-         * The slot is the xdx one, which is free here: the miss path uses it as
-         * scratch.  If it holds %xdi, restore %xdi first.
+         * If the slot holds %xdi, restore %xdi first. With private x86-32
+         * targets we use the free XAX slot instead, as insert_restore_eflags()
+         * still needs the dcontext in XDI.
          */
-        if (restore_xdi) {
+        if (restore_xdi && IBL_EFLAGS_IN_TLS()) {
             insert_shared_restore_dcontext_reg(dcontext, ilist, NULL);
             restore_xdi = false;
         }

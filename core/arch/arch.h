@@ -838,18 +838,17 @@ enum {
     DCONTEXT_BASE_SPILL_SLOT = TLS_REG3_SLOT,
 #endif
     PREFIX_XAX_SPILL_SLOT = TLS_REG0_SLOT,
-#ifdef X86
-    /* The tag of an IBL hit, kept from the hit path for target_delete.  It
-     * overlaps with DCONTEXT_BASE_SPILL_SLOT: the hit path restores %xdi first.
-     */
-    IBL_HIT_TAG_SLOT = TLS_REG3_SLOT,
-#endif
 #ifdef HASHTABLE_STATISTICS
     HTABLE_STATS_SPILL_SLOT = TLS_HTABLE_STATS_SLOT,
 #endif
 };
 
 #ifdef X86
+/* On x86-32 with private IBL targets, the flags restore needs XDI to
+ * address the saved XAX in the dcontext. Leave the XDI spill alone and use
+ * the unused XAX slot for the tag. Otherwise XDI can be restored first.
+ */
+#    define IBL_HIT_TAG_SLOT (IBL_EFLAGS_IN_TLS() ? TLS_REG3_SLOT : TLS_REG0_SLOT)
 /* IBL_HIT_TAG_SLOT for IBL routines that address the dcontext directly. */
 #    define IBL_HIT_TAG_OFFS SCRATCH_REG3_OFFS
 #endif
