@@ -5988,6 +5988,8 @@ if (UNIX)
 
   if (NOT APPLE AND NOT RISCV64) # TODO i#3544: Port tests to RISC-V 64
     tobuild(linux.clone linux/clone.c)
+    # Failed thread-creation clones must release their reserved state.
+    tobuild(linux.clone-fail linux/clone-fail.c)
 
     # A PIE build tests MSR-based TLS instead of GDT-based (i#2089).
     tobuild(linux.clone-pie linux/clone.c)
@@ -6379,6 +6381,13 @@ if (UNIX)
     # TODO i#3544: Port tests to RISC-V 64
     tobuild_ops(linux.vfork linux/vfork.c "" "${execve-sub-path}")
     #tobuild(linux.vfork-fib linux/vfork-fib.c)
+    # Concurrent vfork children of different parent threads.
+    tobuild_ops(linux.vfork-concurrent linux/vfork-concurrent.c "" "${execve-sub-path}")
+    link_with_pthread(linux.vfork-concurrent)
+  endif ()
+  if (LINUX AND X86 AND X64)
+    # The clone3 trampoline is x86-64 assembly.
+    tobuild(linux.clone3-clear-sighand linux/clone3-clear-sighand.c)
   endif ()
 
   if (NOT RISCV64)

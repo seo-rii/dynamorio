@@ -61,6 +61,9 @@
 
 #ifdef LINUX
 #    include <linux/sched.h>
+#    ifndef CLONE_CLEAR_SIGHAND
+#        define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#    endif
 #endif
 
 #include <sys/time.h>
@@ -274,6 +277,9 @@ static bool multiple_handlers_present; /* Accessed using atomics, not the lock. 
 /* in x86.asm */
 void
 main_signal_handler(int sig, kernel_siginfo_t *siginfo, kernel_ucontext_t *ucxt);
+
+static void
+set_handler_sigact_no_logging(kernel_sigaction_t *act, int sig, handler_t handler);
 
 static void
 set_handler_and_record_app(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
@@ -980,12 +986,97 @@ get_clone_record(reg_t xsp)
     return (void *)record;
 }
 
+#ifdef LINUX
+/* clone3 can clear our handlers before the child has any TLS or signal state.
+ * Restore only the fault handlers needed by safe_read during TLS initialization.
+ * The remaining handlers are restored after signal_thread_inherit is complete.
+ * No TLS lookup, logging, allocation, or signal-mask change is safe here.
+ */
+void
+signal_prepare_clone_child(void *clone_record)
+{
+    clone_record_t *record = (clone_record_t *)clone_record;
+    if (record->clone_sysnum != SYS_clone3 ||
+        !TESTANY(CLONE_CLEAR_SIGHAND, record->clone_flags))
+        return;
+    const int faults[] = { SIGSEGV, SIGBUS };
+    for (uint i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        if (!record->info.sighand->we_intercept[faults[i]])
+            continue;
+        kernel_sigaction_t act;
+        set_handler_sigact_no_logging(&act, faults[i], (handler_t)main_signal_handler);
+        DEBUG_DECLARE(int rc =) sigaction_syscall(faults[i], &act, NULL);
+        ASSERT(rc == 0);
+    }
+}
+
+/* A clone3 child with CLONE_CLEAR_SIGHAND always has a private signal
+ * table.  With CLONE_VM it gets a copy in signal_thread_inherit().  Without
+ * CLONE_VM the kernel has already copied the parent's address space and the
+ * child runs the fork path instead.  Rebuild DR's interceptions in both cases.
+ */
+void
+signal_reset_clone3_handlers(dcontext_t *dcontext, uint64 flags)
+{
+    if (!TESTANY(CLONE_CLEAR_SIGHAND, flags))
+        return;
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        kernel_sigaction_t *app = info->sighand->action[i];
+        if (app != NULL) {
+            /* Linux flush_signal_handlers() preserves only SIG_IGN and resets
+             * flags, restorer and mask even for ignored signals.  Use the
+             * app's saved action since the kernel saw DR's handler instead.
+             */
+            bool ignored = app->handler == (handler_t)SIG_IGN;
+            memset(app, 0, sizeof(*app));
+            app->handler = ignored ? (handler_t)SIG_IGN : (handler_t)SIG_DFL;
+            info->restorer_valid[i] = -1;
+        }
+        if (info->sighand->we_intercept[i]) {
+            kernel_sigaction_t act;
+            set_handler_sigact_no_logging(&act, i, (handler_t)main_signal_handler);
+            DEBUG_DECLARE(int rc =) sigaction_syscall(i, &act, NULL);
+            ASSERT(rc == 0);
+        }
+    }
+}
+
+void
+destroy_failed_clone_record(dcontext_t *dcontext, void *clone_record)
+{
+    clone_record_t *record = (clone_record_t *)clone_record;
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    ASSERT_OWN_MUTEX(true, &thread_initexit_lock);
+    ASSERT(record->parent_info == info && record->caller_id == dcontext->owning_thread);
+    if (!TESTANY(CLONE_SIGHAND, record->clone_flags)) {
+        /* Undo only this unstarted child's reservation from handle_clone().
+         * Shared-handler and itimer references are acquired by the child,
+         * so a failed clone has no child reference to release.
+         */
+        d_r_mutex_lock(&info->child_lock);
+        ASSERT(info->num_unstarted_children > 0);
+        info->num_unstarted_children--;
+        d_r_mutex_unlock(&info->child_lock);
+    }
+    /* The record itself is embedded in this never-used child stack. */
+    stack_free(record->dstack, DYNAMORIO_STACK_SIZE);
+}
+#endif
+
 /* i#149/PR 403015: App xsp is passed to the new thread via the clone record. */
 reg_t
 get_clone_record_app_xsp(void *record)
 {
     ASSERT(record != NULL);
     return ((clone_record_t *)record)->app_thread_xsp;
+}
+
+uint64
+get_clone_record_flags(void *record)
+{
+    ASSERT(record != NULL);
+    return ((clone_record_t *)record)->clone_flags;
 }
 
 #ifdef MACOS
@@ -1353,6 +1444,10 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
 
     /* Assumed to be async safe. */
     info->fully_initialized = true;
+#ifdef LINUX
+    if (record != NULL && record->clone_sysnum == SYS_clone3)
+        signal_reset_clone3_handlers(dcontext, record->clone_flags);
+#endif
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
 }
 
@@ -1659,8 +1754,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
 #endif
 }
 
-void
-set_handler_sigact(kernel_sigaction_t *act, int sig, handler_t handler)
+static void
+set_handler_sigact_no_logging(kernel_sigaction_t *act, int sig, handler_t handler)
 {
     act->handler = handler;
 #ifdef MACOS
@@ -1699,6 +1794,12 @@ set_handler_sigact(kernel_sigaction_t *act, int sig, handler_t handler)
     kernel_sigdelset(&act->mask, SIGSEGV);
     if (sig == SUSPEND_SIGNAL || sig == SIGSEGV)
         act->flags |= SA_NODEFER;
+}
+
+void
+set_handler_sigact(kernel_sigaction_t *act, int sig, handler_t handler)
+{
+    set_handler_sigact_no_logging(act, sig, handler);
     /* Sigset is a 1 or 2 elt array of longs on X64/X86.  Treat as 2 elt of
      * uint32. */
     IF_DEBUG(uint32 *mask_sig = (uint32 *)&act->mask.sig[0]);
@@ -2414,6 +2515,21 @@ set_blocked(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
     d_r_mutex_unlock(&info->sigblocked_lock);
 }
+
+#ifdef LINUX
+/* thread_starting() imports the real kernel mask.  A controlled parent also has
+ * virtually blocked signals, which the kernel cannot copy into a clone child.
+ * Preserve that part of the inherited mask without discarding the real mask.
+ */
+void
+signal_finish_clone_child(dcontext_t *dcontext, void *clone_record)
+{
+    clone_record_t *record = (clone_record_t *)clone_record;
+    if (record->clone_sysnum == SYS_clone3 &&
+        TESTANY(CLONE_CLEAR_SIGHAND, record->clone_flags))
+        set_blocked(dcontext, &record->info.app_sigblocked, false /*relative*/);
+}
+#endif
 
 void
 signal_set_mask(dcontext_t *dcontext, kernel_sigset_t *sigset)
