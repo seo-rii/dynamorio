@@ -385,7 +385,7 @@ void
 signal_handle_close(dcontext_t *dcontext, file_t fd);
 
 void
-signal_handle_close_range(dcontext_t *dcontext, uint first, uint last);
+signal_handle_close_range(dcontext_t *dcontext, uint first, uint last, bool unshared);
 #endif
 
 void

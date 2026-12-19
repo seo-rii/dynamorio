@@ -8376,7 +8376,9 @@ pre_system_call(dcontext_t *dcontext)
              * this must run after releasing fd_table (lock order).
              */
             if (!is_cloexec && closed_end > first_fd)
-                signal_handle_close_range(dcontext, first_fd, (uint)(closed_end - 1));
+                signal_handle_close_range(
+                    dcontext, first_fd, (uint)(closed_end - 1),
+                    TESTANY(CLOSE_RANGE_UNSHARE, (uint)sys_param(dcontext, 2)));
 #    endif
         }
         if (ret != 0) {

@@ -41,6 +41,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -49,6 +52,9 @@
 #endif
 #ifndef CLOSE_RANGE_CLOEXEC
 #    define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+#ifndef CLOSE_RANGE_UNSHARE
+#    define CLOSE_RANGE_UNSHARE (1U << 1)
 #endif
 
 static long
@@ -61,6 +67,37 @@ static bool
 is_open(int fd)
 {
     return fcntl(fd, F_GETFD) != -1;
+}
+
+static void *
+close_private_copy(void *arg)
+{
+    int fd = *(int *)arg;
+    if (do_close_range(fd, fd, CLOSE_RANGE_UNSHARE) != 0 || is_open(fd))
+        print("ERROR: private descriptor did not close\n");
+    return NULL;
+}
+
+static void
+test_unshared_signalfd(void)
+{
+    sigset_t mask, saved;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &mask, &saved);
+    int fd = signalfd(-1, &mask, SFD_NONBLOCK);
+    pthread_t worker;
+    if (fd < 0 || pthread_create(&worker, NULL, close_private_copy, &fd) != 0 ||
+        pthread_join(worker, NULL) != 0) {
+        print("ERROR: failed to prepare private close\n");
+        return;
+    }
+    struct signalfd_siginfo info;
+    if (!is_open(fd) || raise(SIGUSR1) != 0 ||
+        read(fd, &info, sizeof(info)) != sizeof(info) || info.ssi_signo != SIGUSR1)
+        print("ERROR: private close affected the original signalfd\n");
+    close(fd);
+    sigprocmask(SIG_SETMASK, &saved, NULL);
 }
 
 int
@@ -76,6 +113,7 @@ main(void)
     }
     if (is_open(fds[0]))
         print("ERROR: single descriptor still open\n");
+    test_unshared_signalfd();
 
     /* Invalid arguments must fail with a positive errno. */
     errno = 0;
