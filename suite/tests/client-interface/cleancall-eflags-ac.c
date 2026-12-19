@@ -40,32 +40,27 @@
 
 #define EFLAGS_AC 0x40000
 
-static int
-work(int n)
-{
-    int sum = 0;
-    for (int i = 0; i < n; i++)
-        sum += i;
-    return sum;
-}
-
 int
 main(void)
 {
-    /* Application code in the window only makes aligned accesses. */
+    int sum;
+    /* Keep a real loop with block entries under AC even in optimized builds.
+     * Save and restore the original flags around the entire window.
+     */
     __asm__ __volatile__("pushfq\n\t"
-                         "orq %0, (%%rsp)\n\t"
+                         "pushfq\n\t"
+                         "orq %1, (%%rsp)\n\t"
                          "popfq\n\t"
-                         :
+                         "xorl %0, %0\n\t"
+                         "movl $100, %%ecx\n\t"
+                         "1: decl %%ecx\n\t"
+                         "addl %%ecx, %0\n\t"
+                         "testl %%ecx, %%ecx\n\t"
+                         "jnz 1b\n\t"
+                         "popfq"
+                         : "=r"(sum)
                          : "i"(EFLAGS_AC)
-                         : "memory", "cc");
-    int sum = work(100);
-    __asm__ __volatile__("pushfq\n\t"
-                         "andq %0, (%%rsp)\n\t"
-                         "popfq\n\t"
-                         :
-                         : "i"(~EFLAGS_AC)
-                         : "memory", "cc");
+                         : "rcx", "memory", "cc");
     print("alignment-checked work: %d\n", sum);
     return 0;
 }

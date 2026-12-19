@@ -39,15 +39,13 @@
 #include "dr_api.h"
 #include "client_tools.h"
 
-#include <stdint.h>
-
-static char buffer[16];
-static volatile uint64_t sink;
+static char buffer[16] __attribute__((aligned(8)));
 
 static void
 unaligned_callee(void)
 {
-    sink += *(volatile uint64_t *)(buffer + 1);
+    /* An explicit load avoids relying on an invalid C alignment assumption. */
+    __asm__ __volatile__("movq 1(%0), %%rax" : : "r"(buffer) : "rax", "memory");
 }
 
 static dr_emit_flags_t
