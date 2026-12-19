@@ -37,8 +37,10 @@
 #include "common/named_pipe.h"
 #include "common/trace_entry.h"
 
-#include <assert.h>
-#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -80,10 +82,8 @@ make_entry(trace_type_t type, unsigned short size, addr_t addr)
 // every entry of that write, it reports the end with a footer and then has
 // nothing more to return: it must not hand back what is left in its buffer.
 bool
-test_no_entries_after_eof()
+test_no_entries_after_eof(const std::string &name)
 {
-    const std::string name =
-        "drmemtrace_ipc_reader_test." + std::to_string(static_cast<long>(getpid()));
     const addr_t tid = 42, pid = 43, pc = 0x1000;
     trace_entry_t bundle = make_entry(TRACE_TYPE_INSTR_BUNDLE, 1, 0);
     bundle.length[0] = 3;
@@ -96,12 +96,19 @@ test_no_entries_after_eof()
         make_entry(TRACE_TYPE_INSTR, 2, pc + 7),
         make_entry(TRACE_TYPE_THREAD_EXIT, sizeof(addr_t), tid),
     };
+    // named_pipe_t::create changes the process umask.
+    mode_t mask = umask(0077);
     raw_ipc_reader_t reader(name.c_str());
+    umask(mask);
     if (!reader) {
         std::cerr << "failed to create the pipe\n";
         return false;
     }
     pid_t child = fork();
+    if (child < 0) {
+        std::cerr << "failed to fork the writer\n";
+        return false;
+    }
     if (child == 0) {
         named_pipe_t writer(name.c_str());
         if (!writer.open_for_write())
@@ -112,9 +119,12 @@ test_no_entries_after_eof()
         writer.close();
         _exit(0);
     }
-    assert(child > 0);
     // Starts the iteration, which consumes entries up to the first instruction.
     if (!reader.init()) {
+        // The writer may still be blocked opening the other end of the FIFO.
+        kill(child, SIGKILL);
+        while (waitpid(child, nullptr, 0) == -1 && errno == EINTR) {
+        }
         std::cerr << "failed to open the pipe for reading\n";
         return false;
     }
@@ -126,8 +136,11 @@ test_no_entries_after_eof()
             break;
     }
     int status;
-    waitpid(child, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         std::cerr << "the writer failed\n";
         return false;
     }
@@ -138,16 +151,16 @@ test_no_entries_after_eof()
         std::cerr << "read " << read.size() << " entries after the first instruction, "
                   << "expected " << expected.size() << "\n";
         for (const trace_entry_t &e : read) {
-            std::cerr << "  " << trace_type_names[e.type] << " size=" << e.size
-                      << " addr=0x" << std::hex << e.addr << std::dec << "\n";
+            std::cerr << "  " << e.type << " size=" << e.size << " addr=0x" << std::hex
+                      << e.addr << std::dec << "\n";
         }
         return false;
     }
     for (size_t i = 0; i < expected.size(); ++i) {
         if (read[i].type != expected[i].type || read[i].size != expected[i].size ||
             read[i].addr != expected[i].addr) {
-            std::cerr << "entry " << i << " is " << trace_type_names[read[i].type]
-                      << ", expected " << trace_type_names[expected[i].type] << "\n";
+            std::cerr << "entry " << i << " is " << read[i].type << ", expected "
+                      << expected[i].type << "\n";
             return false;
         }
     }
@@ -159,7 +172,17 @@ test_no_entries_after_eof()
 int
 test_main(int argc, const char *argv[])
 {
-    if (!test_no_entries_after_eof())
+    // The reader unlinks its pipe on destruction, even if creation failed.
+    // Use a private directory so a stale or unrelated file cannot be removed.
+#ifdef ANDROID
+    char dir[] = "/data/local/tmp/drmemtrace-ipc.XXXXXX";
+#else
+    char dir[] = "/tmp/drmemtrace-ipc.XXXXXX";
+#endif
+    if (mkdtemp(dir) == nullptr)
+        return 1;
+    const bool passed = test_no_entries_after_eof(std::string(dir) + "/trace");
+    if (rmdir(dir) != 0 || !passed)
         return 1;
     std::cerr << "all done\n";
     return 0;
