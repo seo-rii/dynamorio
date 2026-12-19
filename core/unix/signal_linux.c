@@ -253,6 +253,92 @@ sysnum_is_not_restartable(int sysnum)
         sysnum == SYS_io_getevents);
 }
 
+/* i#2563: The kernel only reports signals blocked in its own mask. Include
+ * signals DR is holding on behalf of this thread as well. Linux permits
+ * callers to request just the first few bytes of the mask.
+ */
+bool
+handle_post_sigpending(dcontext_t *dcontext, kernel_sigset_t *set, size_t size)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    kernel_sigset_t pending;
+    if (info->num_pending == 0 || size == 0)
+        return true;
+    kernel_sigemptyset(&pending);
+    if (size > sizeof(pending) || !d_r_safe_read(set, size, &pending))
+        return false;
+    for (int sig = 1; sig <= MAX_SIGNUM; ++sig) {
+        if (info->sigpending[sig] != NULL &&
+            kernel_sigismember(&info->app_sigblocked, sig))
+            kernel_sigaddset(&pending, sig);
+    }
+    return safe_write_ex(set, size, &pending, NULL);
+}
+
+/* i#1188: Consume an already pending, app-blocked signal before entering the
+ * kernel. Return 0 to let the kernel handle waits for future signals, and
+ * invalid arguments that must fail before consuming anything.
+ */
+int
+handle_pre_sigtimedwait(dcontext_t *dcontext, const kernel_sigset_t *set,
+                        kernel_siginfo_t *result, const void *timeout, size_t size)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    kernel_sigset_t waitset;
+    if (info->num_pending == 0 || size != sizeof(waitset) ||
+        !d_r_safe_read(set, sizeof(waitset), &waitset))
+        return 0;
+    if (timeout != NULL) {
+        /* Use the kernel ABI even if libc uses 64-bit time on a 32-bit target. */
+#ifdef SYS_rt_sigtimedwait_time64
+        if (dcontext->sys_num == SYS_rt_sigtimedwait_time64) {
+            int64 ts[2];
+            if (!d_r_safe_read(timeout, sizeof(ts), ts) || ts[0] < 0 ||
+                (uint)ts[1] >= 1000000000)
+                return 0;
+        } else
+#endif
+        {
+            long ts[2];
+            if (!d_r_safe_read(timeout, sizeof(ts), ts) || ts[0] < 0 || ts[1] < 0 ||
+                ts[1] >= 1000000000)
+                return 0;
+        }
+    }
+
+    for (int sig = 1; sig <= MAX_SIGNUM; ++sig) {
+        if (!kernel_sigismember(&waitset, sig) ||
+            !kernel_sigismember(&info->app_sigblocked, sig) ||
+            info->sigpending[sig] == NULL)
+            continue;
+        /* record_pending_signal() prepends new arrivals. Remove the oldest
+         * entry so multiple realtime signals of one number are read FIFO.
+         * Keep signal handlers away from the list and the special heap while
+         * unlinking, and restore the kernel mask before touching app memory.
+         */
+        kernel_sigset_t block, old_mask;
+        kernel_sigfillset(&block);
+        kernel_sigdelset(&block, SIGSEGV);
+        kernel_sigdelset(&block, SIGBUS);
+        if (sigprocmask_syscall(SIG_BLOCK, &block, &old_mask, sizeof(block)) != 0)
+            return 0;
+        sigpending_t **link = &info->sigpending[sig];
+        while ((*link)->next != NULL)
+            link = &(*link)->next;
+        sigpending_t *pending = *link;
+        kernel_siginfo_t value = pending->rt_frame.info;
+        *link = NULL;
+        special_heap_free(info->sigheap, pending);
+        --info->num_pending;
+        sigprocmask_syscall(SIG_SETMASK, &old_mask, NULL, sizeof(old_mask));
+        /* As on Linux a failed copy-out still consumes the signal. */
+        if (result != NULL && !safe_write_ex(result, sizeof(value), &value, NULL))
+            return -EFAULT;
+        return sig;
+    }
+    return 0;
+}
+
 /***************************************************************************
  * SIGNALFD
  */

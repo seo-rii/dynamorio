@@ -4624,8 +4624,11 @@ adjust_syscall_for_restart(dcontext_t *dcontext, thread_sig_info_t *info, int si
          */
         return false;
     }
-    /* Don't restart if the app's handler says not to */
+    /* When a client observes SIG_IGN we queue it for the client, but no
+     * application handler runs to interrupt the syscall.
+     */
     if (info->sighand->action[sig] != NULL &&
+        info->sighand->action[sig]->handler != (handler_t)SIG_IGN &&
         !TESTANY(SA_RESTART, info->sighand->action[sig]->flags)) {
         return false;
     }
@@ -4672,14 +4675,18 @@ adjust_syscall_for_restart(dcontext_t *dcontext, thread_sig_info_t *info, int si
     if (pc == vsyscall_sysenter_return_pc) {
 #ifdef X86
         sc->SC_XIP = (ptr_uint_t)(vsyscall_syscall_end_pc - sys_inst_len);
-        /* To restart sysenter we must re-copy xsp into xbp, as xbp is
-         * clobbered by the kernel.
+        /* Recreate the vDSO's setup of ebp before the syscall instruction.
+         * SYSENTER takes the user stack pointer in ebp. On AMD the 32-bit
+         * SYSCALL instead takes the second argument in ebp, since the
+         * instruction overwrites ecx. The restart context has that argument
+         * back in ecx for the kernel's int 0x80 fallback.
          * XXX: The kernel points at the int 0x80 in vsyscall on a restart
          * and so doesn't have to do this: should we do that too?  If so we'll
          * have to avoid interpreting our own hook which is right after the
          * int 0x80.
          */
-        sc->SC_XBP = sc->SC_XSP;
+        sc->SC_XBP =
+            get_syscall_method() == SYSCALL_METHOD_SYSCALL ? sc->SC_XCX : sc->SC_XSP;
 #else
         ASSERT_NOT_REACHED();
 #endif
@@ -4849,6 +4856,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     bool handled = false;
     bool reroute = false;
     bool at_auto_restart_syscall = false;
+    byte *pre_restart_xip = NULL;
     int syslen = 0;
     reg_t orig_retval_reg = sc->SC_RETURN_REG;
     sigpending_t *pend;
@@ -4894,7 +4902,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     if (get_at_syscall(dcontext))
         syslen = syscall_instr_length(dr_get_isa_mode(dcontext));
 
-    if (info->sighand->action[sig] != NULL &&
+    /* Linux keeps ignored signals pending while blocked. They are visible
+     * to sigpending and can be consumed by sigtimedwait.
+     */
+    if (IF_LINUX(!blocked &&) info->sighand->action[sig] != NULL &&
         info->sighand->action[sig]->handler == (handler_t)SIG_IGN
         /* If a client registered a handler, put this in the queue.
          * Races between registering, queueing, and delivering are fine.
@@ -5067,6 +5078,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                     "\n",
                     pc, pc + syslen);
                 at_auto_restart_syscall = true;
+                pre_restart_xip = (byte *)sc->SC_XIP;
                 sc->SC_XIP += syslen;
                 sc->SC_RETURN_REG = -EINTR;
                 pc = (byte *)sc->SC_XIP;
@@ -5105,6 +5117,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          * existing sysenter restart mechanism.
          */
         at_auto_restart_syscall = true;
+        pre_restart_xip = (byte *)sc->SC_XIP;
         sc->SC_XIP = (reg_t)vsyscall_sysenter_return_pc;
         sc->SC_RETURN_REG = -EINTR;
         pc = (byte *)sc->SC_XIP;
@@ -5244,7 +5257,30 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         /* Happened in DR, do not translate context.  Record for later processing
          * at a safe point with a clean app state.
          */
-        if (!blocked || sig >= OFFS_RT || (blocked && info->sigpending[sig] == NULL)) {
+        /* Queueing a signal when the pending-signal heap's first unit is full
+         * allocates a new unit, which is unsafe here: it acquires locks that the
+         * code we interrupted may hold.  When only one block is left we do not
+         * queue a standard signal that is already pending, which the kernel does
+         * not queue again either, and keep the block for a signal that is not.
+         */
+        int capacity = (int)DYNAMO_OPTION(max_pending_signals) *
+            /* receive_pending_signal() adds a second unit near the limit. */
+            (info->multiple_pending_units ? 2 : 1);
+        bool keep_last_block = sig < OFFS_RT && info->sigpending[sig] != NULL &&
+            info->num_pending + 1 >= capacity;
+        if (keep_last_block) {
+            STATS_INC(num_signals_dropped);
+            SYSLOG_INTERNAL_WARNING_ONCE("dropping already-pending standard signal");
+            if (at_auto_restart_syscall) {
+                /* No handler runs for this signal: let the kernel restart the
+                 * interrupted syscall instead of returning -EINTR to the app.
+                 */
+                sc->SC_XIP = (reg_t)pre_restart_xip;
+                sc->SC_RETURN_REG = orig_retval_reg;
+            }
+        }
+        if (!keep_last_block &&
+            (!blocked || sig >= OFFS_RT || (blocked && info->sigpending[sig] == NULL))) {
             /* only have 1 pending for blocked non-rt signals */
 
             /* To avoid accumulating signals if we're slow in presence of
@@ -7328,6 +7364,42 @@ receive_pending_signal(dcontext_t *dcontext)
         special_heap_free(info->sigheap, temp1);
         special_heap_free(info->sigheap, temp2);
         special_heap_free(info->sigheap, temp3);
+    }
+    /* A signal can interrupt an auto-restart syscall, after which another signal
+     * can arrive before we reach dispatch.  Pending signals are not necessarily
+     * delivered in arrival order.  Restore the interrupted syscall once, before
+     * delivering any of them: otherwise a later delivery can restore an old
+     * register/stack context after the application has already made progress.
+     *
+     * Keep signal selection and blocking unchanged.  In particular, a suppressed,
+     * ignored, or rerouted signal must not discard the syscall's restart.  The
+     * application has not run since the interrupted syscall, so there can be at
+     * most one such context.  FP state remains handled at delivery as before.
+     */
+    sigpending_t *restart = NULL;
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        for (sigpending_t *pending = info->sigpending[i]; pending != NULL;
+             pending = pending->next) {
+            if (pending->use_sigcontext) {
+                ASSERT(restart == NULL);
+                if (restart == NULL)
+                    restart = pending;
+            }
+        }
+    }
+    if (restart != NULL) {
+        kernel_ucontext_t *uc = get_ucontext_from_rt_frame(&restart->rt_frame);
+        sigcontext_t *sc = SIGCXT_FROM_UCXT(uc);
+        sig_full_cxt_t sc_full;
+        sig_full_initialize(&sc_full, uc);
+        dcontext->next_tag = canonicalize_pc_target(dcontext, (app_pc)sc->SC_XIP);
+        /* Preserve the current application SIMD state.  The raw pending frame
+         * has not yet had save_fpstate() repair its state for delivery.
+         */
+        sigcontext_to_mcontext(get_mcontext(dcontext), &sc_full,
+                               DR_MC_INTEGER | DR_MC_CONTROL);
+        IF_ARM(dr_set_isa_mode(dcontext, get_pc_mode_from_cpsr(sc), NULL));
+        restart->use_sigcontext = false;
     }
     for (sig = 1; sig <= MAX_SIGNUM; sig++) {
         if (info->sigpending[sig] != NULL) {

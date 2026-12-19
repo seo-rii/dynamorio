@@ -2875,6 +2875,11 @@ if (UNIX)
   if (X86 OR AARCH64) # XXX i#1551: port asm to ARM
     tobuild_ci(client.cbr-retarget client-interface/cbr-retarget.c "" "" "")
   endif (X86 OR AARCH64)
+  if (LINUX AND NOT ANDROID)
+    tobuild_ci(client.sigpending client-interface/sigpending.c "" "" "")
+    link_with_pthread(client.sigpending)
+    torunonly(linux.sigpending client.sigpending client-interface/sigpending.c "" "")
+  endif ()
   tobuild_ci(client.cleancallsig client-interface/cleancallsig.c "" "" "")
   if (X64 AND NOT RISCV64) # XXX i#3173 Improve testing of emulation API functions
     # TODO i#3544: Port tests to RISC-V 64

@@ -8137,6 +8137,29 @@ pre_system_call(dcontext_t *dcontext)
         handle_pre_alarm(dcontext, (unsigned int)dcontext->sys_param0);
         break;
 #endif
+#ifdef LINUX
+    case SYS_rt_sigpending:
+        dcontext->sys_param0 = sys_param(dcontext, 0);
+        dcontext->sys_param1 = sys_param(dcontext, 1);
+        break;
+#    ifdef SYS_rt_sigtimedwait_time64
+    case SYS_rt_sigtimedwait_time64:
+#    endif
+    case SYS_rt_sigtimedwait: {
+        int res = handle_pre_sigtimedwait(
+            dcontext, (const kernel_sigset_t *)sys_param(dcontext, 0),
+            (kernel_siginfo_t *)sys_param(dcontext, 1),
+            (const void *)sys_param(dcontext, 2), (size_t)sys_param(dcontext, 3));
+        if (res != 0) {
+            execute_syscall = false;
+            if (res > 0)
+                set_success_return_val(dcontext, res);
+            else
+                set_failure_return_val(dcontext, -res);
+        }
+        break;
+    }
+#endif
 #if 0
 #    ifndef X64
     case SYS_signal: {         /* 48 */
@@ -8162,7 +8185,7 @@ pre_system_call(dcontext_t *dcontext)
     }
 #    endif
 #else
-        /* until we've implemented them, keep down here to get warning: */
+    /* until we've implemented them, keep down here to get warning: */
 #    if defined(LINUX) && !defined(X64)
 #        ifndef ARM
     case SYS_signal:
@@ -8180,14 +8203,12 @@ pre_system_call(dcontext_t *dcontext)
 #    endif
 #endif
 #ifdef LINUX
-#    ifdef SYS_rt_sigtimedwait_time64
-    case SYS_rt_sigtimedwait_time64: /* 421 */
-#    endif
-    case SYS_rt_sigtimedwait: /* 177 */
     case SYS_rt_sigqueueinfo: /* 178 */
     case SYS_rt_tgsigqueueinfo:
+#else
+    case SYS_sigpending:
 #endif
-    case IF_MACOS_ELSE(SYS_sigpending, SYS_rt_sigpending): { /* 176 */
+    {
         /* XXX i#92: handle all of these syscalls! */
         LOG(THREAD, LOG_ASYNCH | LOG_SYSCALLS, 1,
             "WARNING: unhandled signal system call %d\n", dcontext->sys_num);
@@ -9672,6 +9693,12 @@ post_system_call(dcontext_t *dcontext)
     }
 #endif
 #ifdef LINUX
+    case SYS_rt_sigpending:
+        if (success &&
+            !handle_post_sigpending(dcontext, (kernel_sigset_t *)dcontext->sys_param0,
+                                    (size_t)dcontext->sys_param1))
+            set_failure_return_val(dcontext, EFAULT);
+        break;
 #    ifdef SYS_ppoll_time64
     case SYS_ppoll_time64:
 #    endif

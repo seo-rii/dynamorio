@@ -353,6 +353,13 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt, int style);
 
 #ifdef LINUX
 bool
+handle_post_sigpending(dcontext_t *dcontext, kernel_sigset_t *set, size_t size);
+
+int
+handle_pre_sigtimedwait(dcontext_t *dcontext, const kernel_sigset_t *set,
+                        kernel_siginfo_t *result, const void *timeout, size_t size);
+
+bool
 handle_pre_extended_syscall_sigmasks(dcontext_t *dcontext, kernel_sigset_t *sigmask,
                                      size_t sizemask, bool *pending);
 
