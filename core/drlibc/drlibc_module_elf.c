@@ -554,6 +554,11 @@ elf_loader_map_phdrs(elf_loader_t *elf, bool fixed, map_fn_t map_func,
                                 /* we don't need MAP_FILE_REACHABLE b/c we're fixed */
                                 MAP_FILE_FIXED);
                     }
+                    /* A per-segment reservation does not guarantee that the
+                     * file mapping will succeed. Do not zero an unmapped tail.
+                     */
+                    if (reserve_segments && map == NULL)
+                        return NULL;
                     ASSERT(map != NULL);
                     /* fill zeros at extend size */
                     file_end = (app_pc)(prog_hdr->p_vaddr + prog_hdr->p_filesz);
@@ -570,8 +575,11 @@ elf_loader_map_phdrs(elf_loader_t *elf, bool fixed, map_fn_t map_func,
                 (app_pc)ALIGN_FORWARD(prog_hdr->p_vaddr + prog_hdr->p_memsz, PAGE_SIZE) +
                 delta;
             seg_size = seg_end - seg_base;
-            if (seg_size > 0 && do_mmap)
-                (*prot_func)(seg_base, seg_size, seg_prot);
+            if (seg_size > 0 && do_mmap) {
+                bool prot_ok = (*prot_func)(seg_base, seg_size, seg_prot);
+                if (reserve_segments && !prot_ok)
+                    return NULL;
+            }
             last_end = seg_end;
         }
     }

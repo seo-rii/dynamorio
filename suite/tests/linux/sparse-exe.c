@@ -30,7 +30,10 @@
  * DAMAGE.
  */
 
-/* The linker puts this BSS-only PT_LOAD at 4 GiB, far from the text. */
+/* Test both a separate file-backed PT_LOAD at 3 GiB and a BSS-only one at
+ * 4 GiB. Neither empty gap should count against the address space limit.
+ */
+static volatile unsigned char initialized __attribute__((section(".sparse_data"))) = 42;
 extern volatile unsigned char sparse[4096];
 __asm__(".pushsection .sparse,\"aw\",@nobits\n"
         "sparse: .skip 4096\n"
@@ -39,8 +42,8 @@ __asm__(".pushsection .sparse,\"aw\",@nobits\n"
 int
 main(void)
 {
-    if (sparse[0] != 0 || sparse[4095] != 0)
+    if (initialized != 42 || sparse[0] != 0 || sparse[4095] != 0)
         return 1;
-    sparse[4095] = 42;
+    sparse[4095] = initialized;
     return sparse[4095] == 42 ? 0 : 1;
 }

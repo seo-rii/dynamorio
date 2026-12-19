@@ -6362,7 +6362,8 @@ if (UNIX)
       add_exe(linux.sparse-exe linux/sparse-exe.c)
       append_property_string(TARGET linux.sparse-exe COMPILE_FLAGS "-mcmodel=large")
       append_link_flags(linux.sparse-exe
-        "-no-pie -fuse-ld=bfd -Wl,--section-start=.sparse=0x100000000")
+        "-no-pie -fuse-ld=bfd -Wl,--section-start=.sparse_data=0xc0000000")
+      append_link_flags(linux.sparse-exe "-Wl,--section-start=.sparse=0x100000000")
       get_target_path_for_execution(sparse_app linux.sparse-exe "${location_suffix}")
       runtest_cmd(sparse_cmd sparse_ops linux.sparse-exe OFF OFF
         "-early_inject;-vm_size;32M;-vmheap_size;32M" OFF)
