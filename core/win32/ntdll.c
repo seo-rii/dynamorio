@@ -1276,6 +1276,8 @@ context_to_mcontext_new_thread(priv_mcontext_t *mcontext, CONTEXT *cxt)
 void
 mcontext_to_context(CONTEXT *cxt, priv_mcontext_t *mcontext, bool set_cur_seg)
 {
+    bool save_legacy =
+        CONTEXT_PRESERVE_XMM && TESTALL(CONTEXT_XMM_FLAG, cxt->ContextFlags);
     /* xref comment in context_to_mcontext */
     ASSERT(TESTALL(CONTEXT_DR_STATE_NO_YMM, cxt->ContextFlags));
     if (set_cur_seg) {
@@ -1299,7 +1301,7 @@ mcontext_to_context(CONTEXT *cxt, priv_mcontext_t *mcontext, bool set_cur_seg)
     cxt->R14 = mcontext->r14;
     cxt->R15 = mcontext->r15;
 #        endif
-    if (CONTEXT_PRESERVE_XMM && TESTALL(CONTEXT_XMM_FLAG, cxt->ContextFlags)) {
+    if (save_legacy) {
         /* no harm done if no sse support */
         /* CONTEXT_FLOATING_POINT or CONTEXT_EXTENDED_REGISTERS */
         int i;
@@ -1331,7 +1333,6 @@ mcontext_to_context(CONTEXT *cxt, priv_mcontext_t *mcontext, bool set_cur_seg)
         byte *ymmh_area = context_ymmh_saved_area(cxt);
         if (ymmh_area != NULL) {
             uint64 *header_bv = (uint64 *)(ymmh_area - XSTATE_HEADER_SIZE);
-            uint bv_high, bv_low;
             int i;
 #        ifndef X64
             /* In 32-bit Windows mcontext, we do not preserve xmm/ymm 6 and 7,
@@ -1359,11 +1360,11 @@ mcontext_to_context(CONTEXT *cxt, priv_mcontext_t *mcontext, bool set_cur_seg)
                        YMMH_REG_SIZE);
             }
             /* XXX i#1312: AVX-512 extended register copies missing yet. */
-            /* The only un-reserved part of the AVX header saved by OP_xsave is
-             * the XSTATE_BV byte.
+            /* XCR0 can enable components which this CONTEXT does not hold.
+             * Preserve the supplied bits and mark only what we wrote. Native
+             * 32-bit Windows can request YMM state without the legacy area.
              */
-            dr_xgetbv(&bv_high, &bv_low);
-            *header_bv = (((uint64)bv_high) << 32) | bv_low;
+            *header_bv |= XCR0_AVX | (save_legacy ? (XCR0_FP | XCR0_SSE) : 0);
         }
     }
     /* XXX i#1312: AVX-512 extended register copies missing yet. */
