@@ -383,6 +383,11 @@ signal_handle_dup(dcontext_t *dcontext, file_t src, file_t dst);
 
 void
 signal_handle_close(dcontext_t *dcontext, file_t fd);
+
+void
+signal_begin_close_range(void);
+void
+signal_end_close_range(dcontext_t *dcontext, uint first, uint64 end, bool unshared);
 #endif
 
 void

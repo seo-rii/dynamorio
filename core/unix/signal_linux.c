@@ -340,11 +340,17 @@ signalfd_thread_exit(dcontext_t *dcontext, thread_sig_info_t *info)
     /* We don't free the pipe until the app closes its fd's but we need to
      * update the dcontext in the global data
      */
-    int sig;
+    int iter = 0;
+    void *payload;
     TABLE_RWLOCK(sigfd_table, write, lock);
-    for (sig = 1; sig <= MAX_SIGNUM; sig++) {
-        if (info->signalfd[sig] != NULL)
-            info->signalfd[sig]->dcontext = NULL;
+    /* Empty masks have no entry in info->signalfd but can still be closed
+     * by another thread after this owner's dcontext has gone away.
+     */
+    while ((iter = generic_hash_iterate_next(GLOBAL_DCONTEXT, sigfd_table, iter, NULL,
+                                             &payload)) >= 0) {
+        sigfd_pipe_t *pipe = (sigfd_pipe_t *)payload;
+        if (pipe->dcontext == dcontext)
+            pipe->dcontext = NULL;
     }
     TABLE_RWLOCK(sigfd_table, write, unlock);
 }
@@ -395,23 +401,23 @@ handle_pre_signalfd(dcontext_t *dcontext, int fd, kernel_sigset_t *mask, size_t 
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int sig;
     kernel_sigset_t local_set;
-    kernel_sigset_t *set;
+    kernel_sigset_t *set = &local_set;
     ptr_int_t retval = -1;
     sigfd_pipe_t *pipe = NULL;
     LOG(THREAD, LOG_ASYNCH, 2, "%s: fd=%d, flags=0x%x\n", __FUNCTION__, fd, flags);
-    if (sizemask == sizeof(sigset_t)) {
-        copy_sigset_to_kernel_sigset((sigset_t *)mask, &local_set);
-        set = &local_set;
-    } else {
-        ASSERT(sizemask == sizeof(kernel_sigset_t));
-        set = mask;
-    }
+    if (sizemask != sizeof(local_set) || TESTANY(~(SFD_CLOEXEC | SFD_NONBLOCK), flags))
+        return -EINVAL;
+    /* Read the entire mask once before taking the table lock. */
+    if (!d_r_safe_read(mask, sizeof(local_set), set))
+        return -EFAULT;
+    TABLE_RWLOCK(sigfd_table, write, lock);
     if (fd != -1) {
-        TABLE_RWLOCK(sigfd_table, read, lock);
         pipe = (sigfd_pipe_t *)generic_hash_lookup(GLOBAL_DCONTEXT, sigfd_table, fd);
-        TABLE_RWLOCK(sigfd_table, read, unlock);
-        if (pipe == NULL)
+        if (pipe == NULL) {
+            TABLE_RWLOCK(sigfd_table, write, unlock);
             return -EINVAL;
+        }
+        retval = fd;
     } else {
         /* XXX i#1189: currently we do not properly handle two signalfds with
          * different but overlapping signal masks, as we do not monitor the
@@ -424,7 +430,25 @@ handle_pre_signalfd(dcontext_t *dcontext, int fd, kernel_sigset_t *mask, size_t 
                 continue;
             if (kernel_sigismember(set, sig) && info->signalfd[sig] != NULL) {
                 pipe = info->signalfd[sig];
-                retval = dup_syscall(pipe->read_fd);
+                /* Reopen the pipe to give a new signalfd its own open file
+                 * description. A dup would share O_NONBLOCK and subsequent
+                 * F_SETFL changes with the first signalfd.
+                 */
+                char path[64];
+                snprintf(path, sizeof(path), "/proc/self/fd/%d", pipe->read_fd);
+                retval = open_syscall(path, O_RDONLY | flags, 0);
+                if (retval == -ENOENT || retval == -EACCES) {
+                    /* Retain the previous best-effort behavior without procfs. */
+                    retval = dynamorio_syscall(
+                        SYS_fcntl, 3, pipe->read_fd,
+                        TESTANY(SFD_CLOEXEC, flags) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+                }
+                if (retval < 0) {
+                    TABLE_RWLOCK(sigfd_table, write, unlock);
+                    return retval;
+                }
+                pipe->refcount++;
+                generic_hash_add(GLOBAL_DCONTEXT, sigfd_table, retval, (void *)pipe);
                 break;
             }
         }
@@ -436,28 +460,40 @@ handle_pre_signalfd(dcontext_t *dcontext, int fd, kernel_sigset_t *mask, size_t 
          * O_NONBLOCK, SFD_CLOEXEC == O_CLOEXEC) are accepted by pipe.
          */
         ptr_int_t res = dynamorio_syscall(SYS_pipe2, 2, fds, flags);
-        if (res < 0)
+        if (res < 0) {
+            TABLE_RWLOCK(sigfd_table, write, unlock);
             return res;
+        }
+        /* As in os_open_protected(), retain an ordinary descriptor when
+         * the private range is disabled or full. Never register a failed dup.
+         */
+        file_t write_fd = fd_priv_dup(fds[1]);
+        if (write_fd >= 0)
+            os_close(fds[1]);
+        else
+            write_fd = fds[1];
+        file_t read_fd = fd_priv_dup(fds[0]);
+        if (read_fd < 0)
+            read_fd = dup_syscall(fds[0]);
+        if (read_fd < 0) {
+            os_close(fds[0]);
+            os_close(write_fd);
+            TABLE_RWLOCK(sigfd_table, write, unlock);
+            return read_fd;
+        }
         pipe = HEAP_TYPE_ALLOC(GLOBAL_DCONTEXT, sigfd_pipe_t, ACCT_OTHER, PROTECTED);
         pipe->dcontext = dcontext;
         pipe->refcount = 1;
-
-        /* Keep our write fd in the private fd space */
-        pipe->write_fd = fd_priv_dup(fds[1]);
-        os_close(fds[1]);
-        if (TESTANY(SFD_CLOEXEC, flags))
+        pipe->write_fd = write_fd;
+        pipe->read_fd = read_fd;
+        if (TESTANY(SFD_CLOEXEC, flags)) {
             fd_mark_close_on_exec(pipe->write_fd);
-        fd_table_add(pipe->write_fd, 0 /*keep across fork*/);
-
-        /* We need an un-closable copy of the read fd in case we need to dup it */
-        pipe->read_fd = fd_priv_dup(fds[0]);
-        if (TESTANY(SFD_CLOEXEC, flags))
             fd_mark_close_on_exec(pipe->read_fd);
+        }
+        fd_table_add(pipe->write_fd, 0 /*keep across fork*/);
         fd_table_add(pipe->read_fd, 0 /*keep across fork*/);
 
-        TABLE_RWLOCK(sigfd_table, write, lock);
         generic_hash_add(GLOBAL_DCONTEXT, sigfd_table, fds[0], (void *)pipe);
-        TABLE_RWLOCK(sigfd_table, write, unlock);
 
         LOG(THREAD, LOG_ASYNCH, 2, "created signalfd pipe app r=%d DR r=%d w=%d\n",
             fds[0], pipe->read_fd, pipe->write_fd);
@@ -473,12 +509,13 @@ handle_pre_signalfd(dcontext_t *dcontext, int fd, kernel_sigset_t *mask, size_t 
                 ASSERT(info->signalfd[sig] == pipe);
             LOG(THREAD, LOG_ASYNCH, 2, "adding signalfd pipe %d for signal %d\n",
                 pipe->write_fd, sig);
-        } else if (info->signalfd[sig] != NULL) {
+        } else if (info->signalfd[sig] == pipe) {
             info->signalfd[sig] = NULL;
             LOG(THREAD, LOG_ASYNCH, 2, "removing signalfd pipe=%d for signal %d\n",
                 pipe->write_fd, sig);
         }
     }
+    TABLE_RWLOCK(sigfd_table, write, unlock);
     return retval;
 }
 
@@ -531,12 +568,11 @@ void
 signal_handle_dup(dcontext_t *dcontext, file_t src, file_t dst)
 {
     sigfd_pipe_t *pipe;
-    TABLE_RWLOCK(sigfd_table, read, lock);
-    pipe = (sigfd_pipe_t *)generic_hash_lookup(GLOBAL_DCONTEXT, sigfd_table, src);
-    TABLE_RWLOCK(sigfd_table, read, unlock);
-    if (pipe == NULL)
+    if (src == dst)
         return;
     TABLE_RWLOCK(sigfd_table, write, lock);
+    /* dup2 and dup3 atomically close dst, even for an ordinary source fd. */
+    generic_hash_remove(GLOBAL_DCONTEXT, sigfd_table, dst);
     pipe = (sigfd_pipe_t *)generic_hash_lookup(GLOBAL_DCONTEXT, sigfd_table, src);
     if (pipe != NULL) {
         pipe->refcount++;
@@ -559,6 +595,35 @@ signal_handle_close(dcontext_t *dcontext, file_t fd)
     if (pipe != NULL) {
         /* this will call sigfd_pipe_free() */
         generic_hash_remove(GLOBAL_DCONTEXT, sigfd_table, fd);
+    }
+    TABLE_RWLOCK(sigfd_table, write, unlock);
+}
+
+/* Serialize the kernel close and removal of its registrations with pipe
+ * creation. An fd number can be reused as soon as the kernel closes it.
+ * Acquire this lock before fd_table, as in sigfd_pipe_free().
+ */
+void
+signal_begin_close_range(void)
+{
+    TABLE_RWLOCK(sigfd_table, write, lock);
+}
+
+void
+signal_end_close_range(dcontext_t *dcontext, uint first, uint64 end, bool unshared)
+{
+    /* CLOSE_RANGE_UNSHARE closes only the caller's copies. A signalfd
+     * registered by another thread still has its reader in the original
+     * descriptor table. Keep its signal routing and backing pipe alive.
+     */
+    int iter = 0;
+    ptr_uint_t key;
+    void *payload;
+    while ((iter = generic_hash_iterate_next(GLOBAL_DCONTEXT, sigfd_table, iter, &key,
+                                             &payload)) >= 0) {
+        sigfd_pipe_t *pipe = (sigfd_pipe_t *)payload;
+        if (key >= first && key < end && (!unshared || pipe->dcontext == dcontext))
+            iter = generic_hash_iterate_remove(GLOBAL_DCONTEXT, sigfd_table, iter, key);
     }
     TABLE_RWLOCK(sigfd_table, write, unlock);
 }
