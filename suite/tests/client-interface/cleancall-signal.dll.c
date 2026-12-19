@@ -62,6 +62,11 @@ callee(unsigned int *count)
         dr_mcontext_t mc = { sizeof(mc), DR_MC_CONTROL | DR_MC_INTEGER };
         if (!dr_get_mcontext(drcontext, &mc) || mc.pc != NULL)
             dr_fprintf(STDERR, "clean call context has pc " PFX "\n", mc.pc);
+        /* Round-tripping the public context must not clear the private
+         * continuation used to deliver the signal below.
+         */
+        if (!dr_set_mcontext(drcontext, &mc))
+            dr_fprintf(STDERR, "failed to set clean call context\n");
         fired = 1;
         syscall(SYS_tgkill, dr_get_process_id(), dr_get_thread_id(drcontext), SIGUSR1);
     }
@@ -75,6 +80,7 @@ event_bb(void *drcontext, void *tag, instrlist_t *bb, bool for_trace, bool trans
     unsigned int *count = &counts[((ptr_uint_t)tag >> 2) & (SLOTS - 1)];
     dr_insert_clean_call_ex(drcontext, bb, instrlist_first_app(bb), (void *)callee,
                             DR_CLEANCALL_READS_APP_CONTEXT |
+                                DR_CLEANCALL_WRITES_APP_CONTEXT |
                                 (out_of_line ? DR_CLEANCALL_ALWAYS_OUT_OF_LINE : 0),
                             1, OPND_CREATE_INTPTR(count));
     return DR_EMIT_DEFAULT;

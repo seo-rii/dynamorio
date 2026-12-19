@@ -6860,8 +6860,20 @@ dr_set_mcontext(void *drcontext, dr_mcontext_t *context)
 #    endif
     }
 #endif
+#if defined(X86) && defined(UNIX)
+    /* The clean call's saved pc is private to the signal handler. In particular,
+     * dr_get_mcontext() returns NULL here, which a client can pass right back.
+     * Preserve the continuation even if a later context field fails validation.
+     */
+    app_pc continuation = state->pc;
+    bool copied = dr_mcontext_to_priv_mcontext(state, context);
+    state->pc = continuation;
+    if (!copied)
+        return false;
+#else
     if (!dr_mcontext_to_priv_mcontext(state, context))
         return false;
+#endif
 #if defined(AARCHXX) || defined(RISCV64)
     if (TESTANY(DR_MC_INTEGER, context->flags)) {
         /* restore the reg val on the stack clobbered by the copy above */

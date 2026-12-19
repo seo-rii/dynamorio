@@ -4844,8 +4844,11 @@ is_clean_call_save_return(dcontext_t *dcontext, cache_pc pc)
     if (pc == NULL || !in_fcache(pc) ||
         !d_r_safe_read(pc - sizeof(call), sizeof(call), call))
         return false;
+    int displacement;
+    memcpy(&displacement, &call[1], sizeof(displacement));
     return call[0] == RAW_OPCODE_call &&
-        pc + *(int *)&call[1] == get_clean_call_save(dcontext _IF_X64(GENCODE_X64));
+        (ptr_uint_t)pc + displacement ==
+        (ptr_uint_t)get_clean_call_save(dcontext _IF_X64(GENCODE_X64));
 #else
     return false;
 #endif
