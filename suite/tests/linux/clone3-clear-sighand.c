@@ -38,6 +38,7 @@
  */
 
 #include "tools.h"
+#include "../../core/unix/include/clone3.h"
 
 #include <errno.h>
 #include <linux/sched.h>
@@ -49,9 +50,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#ifndef SYS_clone3
-#    define SYS_clone3 435
-#endif
 #ifndef CLONE_CLEAR_SIGHAND
 #    define CLONE_CLEAR_SIGHAND 0x100000000ULL
 #endif
@@ -137,7 +135,7 @@ clone_clear_child(int failed_exec)
  * through a libc wrapper.  RDX survives the syscall and carries the mode.
  */
 long
-raw_clone3(struct clone_args *args, size_t size, int failed_exec);
+raw_clone3(clone3_syscall_args_t *args, size_t size, int failed_exec);
 __asm__(".text\n"
         ".globl raw_clone3\n"
         ".type raw_clone3,@function\n"
@@ -178,7 +176,9 @@ run_mode(const char *name, bool share_vm, int failed_exec)
     const size_t stack_size = 64 * 1024;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-    struct clone_args args;
+    if (stack == MAP_FAILED)
+        exit(1);
+    clone3_syscall_args_t args;
     memset(&args, 0, sizeof(args));
     args.flags = CLONE_CLEAR_SIGHAND;
     args.exit_signal = SIGCHLD;
@@ -191,6 +191,11 @@ run_mode(const char *name, bool share_vm, int failed_exec)
     if (child == -ENOSYS || child == -EINVAL) {
         /* Kernels before 5.5 lack clone3 or CLONE_CLEAR_SIGHAND. */
         print("%s: ok\n", name);
+        munmap(stack, stack_size);
+        return;
+    }
+    if (child < 0) {
+        print("%s: clone3 failed with error %ld\n", name, -child);
         munmap(stack, stack_size);
         return;
     }
@@ -228,6 +233,8 @@ main(void)
     process_mask(&expected_mask);
     observed = mmap(NULL, sizeof(*observed), PROT_READ | PROT_WRITE,
                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (observed == MAP_FAILED)
+        return 1;
     run_mode("vfork child", true, 0);
     run_mode("vfork child with failed execve", true, 1);
     run_mode("fork child", false, 0);

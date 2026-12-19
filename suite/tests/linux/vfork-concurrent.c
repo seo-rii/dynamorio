@@ -59,6 +59,10 @@ spawner(void *arg)
     for (int i = 0; i < NUM_ROUNDS; i++) {
         pthread_barrier_wait(&barrier);
         pid_t child = vfork();
+        if (child < 0) {
+            failures++;
+            continue;
+        }
         if (child == 0) {
             const char *argv[] = { exec_path, "/fake/path/it_worked", NULL };
             /* Only raw syscalls before execve: the parent's memory is shared. */
@@ -72,8 +76,7 @@ spawner(void *arg)
         do {
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
-        if (child < 0 || waited != child || !WIFEXITED(status) ||
-            WEXITSTATUS(status) != 0)
+        if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
             failures++;
     }
     return (void *)failures;
@@ -90,15 +93,20 @@ main(int argc, char **argv)
     }
     exec_path = argv[1];
     null_fd = open("/dev/null", O_WRONLY);
-    pthread_barrier_init(&barrier, NULL, NUM_THREADS);
-    for (int i = 0; i < NUM_THREADS; i++)
-        pthread_create(&threads[i], NULL, spawner, NULL);
+    if (null_fd < 0 || pthread_barrier_init(&barrier, NULL, NUM_THREADS) != 0)
+        return 1;
+    for (int i = 0; i < NUM_THREADS; i++) {
+        if (pthread_create(&threads[i], NULL, spawner, NULL) != 0)
+            return 1;
+    }
     for (int i = 0; i < NUM_THREADS; i++) {
         void *result;
-        pthread_join(threads[i], &result);
+        if (pthread_join(threads[i], &result) != 0)
+            return 1;
         failures += (long)result;
     }
     pthread_barrier_destroy(&barrier);
+    close(null_fd);
     print("%d concurrent vforks, %ld failures\n", NUM_THREADS * NUM_ROUNDS, failures);
     return 0;
 }

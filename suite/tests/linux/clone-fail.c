@@ -38,6 +38,7 @@
  */
 
 #include "tools.h"
+#include "../../core/unix/include/clone3.h"
 
 #include <errno.h>
 #include <sched.h>
@@ -49,6 +50,39 @@
 
 #define NUM_ATTEMPTS 1000
 #define EXIT_WAIT_SECONDS 30
+#ifndef SYS_clone3
+#    define SYS_clone3 435
+#endif
+
+/* i#5903: After a failed clone3, a vfork fallback must leave the parent
+ * able to change its signal dispositions without waiting for a phantom child.
+ */
+static void
+check_vfork_fallback(void)
+{
+    struct sigaction saved;
+    if (sigaction(SIGUSR1, NULL, &saved) != 0)
+        exit(1);
+    clone3_syscall_args_t args = { 0 };
+    /* CLONE_THREAD without CLONE_SIGHAND is invalid on every kernel. */
+    args.flags = CLONE_VM | CLONE_VFORK | CLONE_THREAD;
+    args.exit_signal = SIGCHLD;
+    if (syscall(SYS_clone3, &args, sizeof(args)) != -1 ||
+        (errno != EINVAL && errno != ENOSYS))
+        exit(1);
+    pid_t child = vfork();
+    if (child == 0)
+        _exit(0);
+    if (child < 0 || sigaction(SIGUSR1, &saved, NULL) != 0)
+        exit(1);
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        exit(1);
+}
 
 static void
 fail_clones(void)
@@ -69,7 +103,10 @@ int
 main(void)
 {
     pid_t child = fork();
+    if (child < 0)
+        return 1;
     if (child == 0) {
+        check_vfork_fallback();
         fail_clones();
         exit(0);
     }
@@ -77,6 +114,8 @@ main(void)
     int status;
     for (int i = 0; i < EXIT_WAIT_SECONDS * 20; i++) {
         pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited < 0 && errno != EINTR)
+            return 1;
         if (waited == child) {
             print("child exited with status %d\n",
                   WIFEXITED(status) ? WEXITSTATUS(status) : -1);
