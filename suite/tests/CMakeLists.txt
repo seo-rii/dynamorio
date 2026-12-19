@@ -6352,6 +6352,25 @@ if (UNIX)
     torunonly(linux.fib-conflict-early linux.fib-conflict common/fib.c "-early_inject" "")
   endif ()
 
+  if (X86 AND X64 AND LINUX AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+    # Force the distance between PT_LOADs to exceed RLIMIT_AS, while leaving
+    # ample space for the segments themselves and DR's reservations.
+    find_program(PRLIMIT_EXECUTABLE prlimit)
+    # GNU gold can fail internally when laying out this distant NOBITS section.
+    find_program(LD_BFD_EXECUTABLE ld.bfd)
+    if (PRLIMIT_EXECUTABLE AND LD_BFD_EXECUTABLE)
+      add_exe(linux.sparse-exe linux/sparse-exe.c)
+      append_property_string(TARGET linux.sparse-exe COMPILE_FLAGS "-mcmodel=large")
+      append_link_flags(linux.sparse-exe
+        "-no-pie -fuse-ld=bfd -Wl,--section-start=.sparse=0x100000000")
+      get_target_path_for_execution(sparse_app linux.sparse-exe "${location_suffix}")
+      runtest_cmd(sparse_cmd sparse_ops linux.sparse-exe OFF OFF
+        "-early_inject;-vm_size;32M;-vmheap_size;32M" OFF)
+      add_test(linux.sparse-exe ${PRLIMIT_EXECUTABLE} --as=1073741824 --
+        ${sparse_cmd} ${sparse_app})
+    endif ()
+  endif ()
+
   # Test fully static executables, which we only support with early injection
   # or static DR.
   # XXX i#1874: get working on Android

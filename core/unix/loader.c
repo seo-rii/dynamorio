@@ -1905,11 +1905,11 @@ byte *
 map_exe_file_and_brk(file_t f, size_t *size DR_PARAM_INOUT, uint64 offs, app_pc addr,
                      uint prot, map_flags_t map_flags)
 {
-    /* A little hacky: we assume the MEMPROT_NONE is the overall mmap for the whole
-     * region, where our goal is to push it back for top-down PIE filling to leave
-     * room for a reasonable brk.
+    /* Leave room for the brk when the kernel selects a PIE's base.
+     * A fixed image cannot move. In particular, do not map and unmap a
+     * brk-sized range after each segment of a sparse executable.
      */
-    if (prot == MEMPROT_NONE && offs == 0) {
+    if (prot == MEMPROT_NONE && offs == 0 && !TESTANY(MAP_FILE_FIXED, map_flags)) {
         size_t sz_with_brk = *size + APP_BRK_GAP;
         byte *res = os_map_file(f, &sz_with_brk, offs, addr, prot, map_flags);
         if (res != NULL)
@@ -2322,8 +2322,8 @@ privload_early_inject(void **sp, byte *old_libdr_base, size_t old_libdr_size)
                                    privload_map_flags(MODLOAD_IS_APP /*!reachable*/),
                                    NULL /*overlap_map_func*/);
     apicheck(exe_map != NULL,
-             "Failed to load application.  "
-             "Check path and architecture.");
+             "Failed to map application segments.  Check the address space limit "
+             "and requested load addresses.");
     ASSERT(is_elf_so_header(exe_map, 0));
 
     /* i#1660: the app may have passed a relative path or a symlink to execve,

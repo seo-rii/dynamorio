@@ -425,11 +425,21 @@ elf_loader_map_phdrs(elf_loader_t *elf, bool fixed, map_fn_t map_func,
                         ((fixed && map_base != NULL) ? MAP_FILE_FIXED : 0) |
                         (TESTANY(MODLOAD_REACHABLE, flags) ? MAP_FILE_REACHABLE : 0) |
                         (TESTANY(MODLOAD_IS_APP, flags) ? MAP_FILE_APP : 0));
-    if (lib_base == NULL)
-        return NULL;
-    LOG(GLOBAL, LOG_LOADER, 3,
-        "%s: initial reservation " PFX "-" PFX " vs preferred " PFX "\n", __FUNCTION__,
-        lib_base, lib_base + initial_map_size, map_base);
+    /* Linux can load an ET_EXEC even when the gaps between PT_LOADs are
+     * larger than RLIMIT_AS. In early injection a fixed main executable
+     * needs no relocation, so we can retry with per-segment reservations.
+     * Keep the full image span for computing the break. Mapping failure
+     * here is fatal to startup, unlike a failure to load a private library.
+     */
+    bool reserve_segments = lib_base == NULL;
+    if (reserve_segments) {
+        if (!fixed || map_base == NULL || elf_hdr->e_type != ET_EXEC ||
+            !TESTANY(MODLOAD_IS_APP, flags))
+            return NULL;
+        lib_base = map_base;
+    }
+    LOG(GLOBAL, LOG_LOADER, 3, "%s: image span " PFX "-" PFX " vs preferred " PFX "\n",
+        __FUNCTION__, lib_base, lib_base + initial_map_size, map_base);
     if (TESTANY(MODLOAD_SEPARATE_BSS, flags) && initial_map_size > elf->image_size)
         elf->image_size = initial_map_size - PAGE_SIZE;
     else
@@ -472,7 +482,23 @@ elf_loader_map_phdrs(elf_loader_t *elf, bool fixed, map_fn_t map_func,
                 (app_pc)ALIGN_FORWARD(prog_hdr->p_vaddr + prog_hdr->p_memsz, PAGE_SIZE) +
                 delta;
             seg_size = seg_end - seg_base;
-            if (seg_base != last_end) {
+            if (reserve_segments) {
+                /* Reserve the file-backed pages and anonymous BSS, without
+                 * touching a page shared with the previous segment. Keep
+                 * the optional guard page after the last segment.
+                 */
+                app_pc start = MAX(last_end, seg_base);
+                app_pc end = mem_end;
+                if (mem_end == lib_end && TESTANY(MODLOAD_SEPARATE_BSS, flags))
+                    end += PAGE_SIZE;
+                if (end > start) {
+                    size_t size = end - start;
+                    if ((*map_func)(-1, &size, 0, start, MEMPROT_NONE,
+                                    MAP_FILE_COPY_ON_WRITE | MAP_FILE_IMAGE |
+                                        MAP_FILE_FIXED | MAP_FILE_APP) == NULL)
+                        return NULL;
+                }
+            } else if (seg_base != last_end) {
                 /* XXX: a hole, I reserve this space instead of unmap it */
                 size_t hole_size = seg_base - last_end;
                 (*prot_func)(last_end, hole_size, MEMPROT_NONE);
