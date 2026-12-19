@@ -586,6 +586,8 @@ get_clone_record(reg_t xsp);
 void
 signal_prepare_clone_child(void *clone_record);
 void
+signal_reset_clone3_handlers(dcontext_t *dcontext, uint64 flags);
+void
 signal_finish_clone_child(dcontext_t *dcontext, void *clone_record);
 /* No child was created; caller holds thread_initexit_lock. */
 void

@@ -6042,7 +6042,7 @@ is_thread_create_syscall(dcontext_t *dcontext _IF_LINUX(void *maybe_clone_args))
 }
 
 #ifdef LINUX
-static ptr_uint_t
+static uint64
 get_stored_clone3_flags(dcontext_t *dcontext)
 {
     return ((uint64)dcontext->sys_param4 << 32) | dcontext->sys_param3;
@@ -9275,6 +9275,13 @@ post_system_call(dcontext_t *dcontext)
             dcontext->owning_thread = child;
             dcontext->owning_process = get_process_id();
 
+#ifdef LINUX
+            /* A fork-like clone3 has no clone record or new_thread_setup().
+             * Restore the handlers before any fork callbacks can run.
+             */
+            if (sysnum == SYS_clone3)
+                signal_reset_clone3_handlers(dcontext, get_stored_clone3_flags(dcontext));
+#endif
             /* now let dynamo initialize new shared memory, logfiles, etc.
              * need access to static vars in dynamo.c, that's why we don't do it. */
             /* XXX - xref PR 246902 - d_r_dispatch runs a lot of code before

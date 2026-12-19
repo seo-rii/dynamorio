@@ -282,9 +282,6 @@ static void
 set_handler_sigact_no_logging(kernel_sigaction_t *act, int sig, handler_t handler);
 
 static void
-set_our_handler_sigact(kernel_sigaction_t *act, int sig);
-
-static void
 set_handler_and_record_app(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
                            kernel_sigaction_t *act);
 
@@ -1013,6 +1010,38 @@ signal_prepare_clone_child(void *clone_record)
     }
 }
 
+/* A clone3 child with CLONE_CLEAR_SIGHAND always has a private signal
+ * table.  With CLONE_VM it gets a copy in signal_thread_inherit().  Without
+ * CLONE_VM the kernel has already copied the parent's address space and the
+ * child runs the fork path instead.  Rebuild DR's interceptions in both cases.
+ */
+void
+signal_reset_clone3_handlers(dcontext_t *dcontext, uint64 flags)
+{
+    if (!TESTANY(CLONE_CLEAR_SIGHAND, flags))
+        return;
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        kernel_sigaction_t *app = info->sighand->action[i];
+        if (app != NULL) {
+            /* Linux flush_signal_handlers() preserves only SIG_IGN and resets
+             * flags, restorer and mask even for ignored signals.  Use the
+             * app's saved action since the kernel saw DR's handler instead.
+             */
+            bool ignored = app->handler == (handler_t)SIG_IGN;
+            memset(app, 0, sizeof(*app));
+            app->handler = ignored ? (handler_t)SIG_IGN : (handler_t)SIG_DFL;
+            info->restorer_valid[i] = -1;
+        }
+        if (info->sighand->we_intercept[i]) {
+            kernel_sigaction_t act;
+            set_handler_sigact_no_logging(&act, i, (handler_t)main_signal_handler);
+            DEBUG_DECLARE(int rc =) sigaction_syscall(i, &act, NULL);
+            ASSERT(rc == 0);
+        }
+    }
+}
+
 void
 destroy_failed_clone_record(dcontext_t *dcontext, void *clone_record)
 {
@@ -1209,9 +1238,6 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
     clone_record_t *record = (clone_record_t *)clone_record;
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int i;
-    bool clear_sighand = false;
-    IF_LINUX(if (record != NULL && record->clone_sysnum == SYS_clone3) clear_sighand =
-                 TESTANY(CLONE_CLEAR_SIGHAND, record->clone_flags);)
     if (record != NULL) {
         LOG(THREAD, LOG_ASYNCH, 1, "continuation pc is " PFX "\n",
             record->continuation_pc);
@@ -1276,19 +1302,6 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
                         dcontext, sizeof(kernel_sigaction_t));
                     memcpy(info->sighand->action[i], record->info.sighand->action[i],
                            sizeof(kernel_sigaction_t));
-                    if (clear_sighand) {
-                        /* Match Linux flush_signal_handlers(): preserve only SIG_IGN,
-                         * and reset flags, restorer, and mask even for ignored signals.
-                         * Do not sample the kernel here: it cleared DR's handler, not
-                         * the application's virtualized disposition.
-                         */
-                        handler_t handler =
-                            info->sighand->action[i]->handler == (handler_t)SIG_IGN
-                            ? (handler_t)SIG_IGN
-                            : (handler_t)SIG_DFL;
-                        memset(info->sighand->action[i], 0, sizeof(kernel_sigaction_t));
-                        info->sighand->action[i]->handler = handler;
-                    }
                     LOG(THREAD, LOG_ASYNCH, 2, "\thandler for signal %d is " PFX "\n", i,
                         info->sighand->action[i]->handler);
                 }
@@ -1431,20 +1444,10 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
 
     /* Assumed to be async safe. */
     info->fully_initialized = true;
-    if (clear_sighand) {
-        /* This child has a private signal table.  Restore only DR's existing
-         * interceptions after all per-thread state is ready for delivery.
-         * Keep the already reconstructed application dispositions intact.
-         */
-        for (i = 1; i <= MAX_SIGNUM; i++) {
-            if (!info->sighand->we_intercept[i])
-                continue;
-            kernel_sigaction_t act;
-            set_our_handler_sigact(&act, i);
-            DEBUG_DECLARE(int rc =) sigaction_syscall(i, &act, NULL);
-            ASSERT(rc == 0);
-        }
-    }
+#ifdef LINUX
+    if (record != NULL && record->clone_sysnum == SYS_clone3)
+        signal_reset_clone3_handlers(dcontext, record->clone_flags);
+#endif
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
 }
 

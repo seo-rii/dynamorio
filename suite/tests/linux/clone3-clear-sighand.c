@@ -30,9 +30,9 @@
  * DAMAGE.
  */
 
-/* clone3 with CLONE_CLEAR_SIGHAND (and CLONE_VM | CLONE_VFORK, as posix_spawn
- * uses) makes the kernel reset the child's handlers, including the runtime's
- * own.  The child must still run under the runtime, observe default
+/* clone3 with CLONE_CLEAR_SIGHAND resets the child's handlers, including the
+ * runtime's own, both with CLONE_VM | CLONE_VFORK (as in posix_spawn) and
+ * with a private address space.  The child must observe default
  * dispositions for caught signals and kept SIG_IGN ones, keep the parent's
  * blocked mask, and leave the parent's handlers untouched.
  */
@@ -154,7 +154,7 @@ __asm__(".text\n"
         ".size raw_clone3, .-raw_clone3\n");
 
 static void
-run_mode(const char *name, int failed_exec)
+run_mode(const char *name, bool share_vm, int failed_exec)
 {
     struct sigaction caught, ignored, caught_before, ignored_before, caught_after,
         ignored_after;
@@ -180,10 +180,13 @@ run_mode(const char *name, int failed_exec)
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     struct clone_args args;
     memset(&args, 0, sizeof(args));
-    args.flags = CLONE_CLEAR_SIGHAND | CLONE_VM | CLONE_VFORK;
+    args.flags = CLONE_CLEAR_SIGHAND;
     args.exit_signal = SIGCHLD;
-    args.stack = (uintptr_t)stack;
-    args.stack_size = stack_size;
+    if (share_vm) {
+        args.flags |= CLONE_VM | CLONE_VFORK;
+        args.stack = (uintptr_t)stack;
+        args.stack_size = stack_size;
+    }
     long child = raw_clone3(&args, sizeof(args), failed_exec);
     if (child == -ENOSYS || child == -EINVAL) {
         /* Kernels before 5.5 lack clone3 or CLONE_CLEAR_SIGHAND. */
@@ -225,7 +228,8 @@ main(void)
     process_mask(&expected_mask);
     observed = mmap(NULL, sizeof(*observed), PROT_READ | PROT_WRITE,
                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    run_mode("vfork child", 0);
-    run_mode("vfork child with failed execve", 1);
+    run_mode("vfork child", true, 0);
+    run_mode("vfork child with failed execve", true, 1);
+    run_mode("fork child", false, 0);
     return 0;
 }
