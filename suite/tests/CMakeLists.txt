@@ -6300,6 +6300,12 @@ if (UNIX)
       link_with_pthread(linux.signal-flush-race)
     endif ()
 
+    if (X86) # The test generates x86 code.
+      tobuild_ops(linux.selfmod-patch-race linux/selfmod-patch-race.c
+        "-sandbox_writable" "")
+      link_with_pthread(linux.selfmod-patch-race)
+    endif ()
+
     # The race is detected by a consistency check in debug builds.
     if (X86 AND DEBUG) # The test generates x86 code.
       tobuild(linux.mprotect-code-race linux/mprotect-code-race.c)
